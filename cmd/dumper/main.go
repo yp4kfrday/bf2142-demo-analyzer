@@ -185,8 +185,41 @@ func waitForAttachment(sigChan <-chan os.Signal) (*game.Attachment, bool) {
 	}
 }
 
+func dumpFreeCamProbe(m *game.MemoryReader, freeCamPtr uint32) {
+	fmt.Printf("\n========== RAW DUMP of MultiPlayerFreeCamera (0x%08X) ==========\n", freeCamPtr)
+	if mat, err := m.ReadMatrix4x4(freeCamPtr + game.OffObjectWorldMat); err == nil {
+		fmt.Printf("  WorldMatrix (+0x98):\n")
+		fmt.Printf("    Right   (+0x98): [%7.3f, %7.3f, %7.3f, %7.3f]\n", mat[0][0], mat[0][1], mat[0][2], mat[0][3])
+		fmt.Printf("    Up      (+0xA8): [%7.3f, %7.3f, %7.3f, %7.3f]\n", mat[1][0], mat[1][1], mat[1][2], mat[1][3])
+		fmt.Printf("    Forward (+0xB8): [%7.3f, %7.3f, %7.3f, %7.3f]\n", mat[2][0], mat[2][1], mat[2][2], mat[2][3])
+		fmt.Printf("    Pos     (+0xC8): [%7.2f, %7.2f, %7.2f, %7.2f]\n", mat[3][0], mat[3][1], mat[3][2], mat[3][3])
+	}
+
+	var buf [0x220]byte
+	if err := m.ReadRaw(freeCamPtr, buf[:]); err != nil {
+		fmt.Printf("  ReadRaw failed: %v\n", err)
+		return
+	}
+	fmt.Println("  Non-zero finite float32 fields outside +0x98..+0xD8 (angle/speed/flag candidates):")
+	for off := uint32(0); off+4 <= uint32(len(buf)); off += 4 {
+		if off >= 0x98 && off < 0xD8 {
+			continue
+		}
+		bits := binary.LittleEndian.Uint32(buf[off : off+4])
+		if bits == 0 || (bits >= 0x00400000 && bits < game.MaxUserAddr) {
+			continue
+		}
+		f := math.Float32frombits(bits)
+		if math3d.IsFiniteFloat(f) && math.Abs(float64(f)) >= 0.001 && math.Abs(float64(f)) <= 10000.0 {
+			fmt.Printf("    +0x%03X: %10.4f (0x%08X)\n", off, f, bits)
+		}
+	}
+	fmt.Println("==================================================================")
+}
+
 func main() {
 	scanPlayerFlag := flag.Bool("scan-player", false, "Dump first CPlayer 0x200 bytes and search for strings/matrices")
+	scanFreeCamFlag := flag.Bool("scan-freecam", false, "Dump MultiPlayerFreeCamera (+0x00..+0x220) matrix and float/angle candidates")
 	flag.Parse()
 
 	fmt.Println("====================================================")
@@ -217,6 +250,7 @@ func main() {
 	defer ticker.Stop()
 
 	didScanPlayer := false
+	didScanFreeCam := false
 
 	for {
 		select {
@@ -244,8 +278,8 @@ func main() {
 			fmt.Printf("  Renderer:      0x%08X\n", renderer)
 
 			demoSt := att.ReadDemoState()
-			fmt.Printf("  Game[+0x61B5D8]: 0x%08X | DemoRec[+0x140]: 0x%08X | ReplayCam[+0xF0]: 0x%08X\n",
-				demoSt.GamePtr, demoSt.DemoRecorderPtr, demoSt.ReplayCamPtr)
+			fmt.Printf("  Game[+0x61B5D8]: 0x%08X | DemoRec[+0x140]: 0x%08X | ReplayCam[+0xF0]: 0x%08X | FreeCam[+0x0C->+0x04]: 0x%08X\n",
+				demoSt.GamePtr, demoSt.DemoRecorderPtr, demoSt.ReplayCamPtr, demoSt.FreeCamPtr)
 			if demoSt.DemoActive {
 				modeStr := "FreeCam"
 				if demoSt.CameraMode != 0 {
@@ -253,12 +287,17 @@ func main() {
 				}
 				fmt.Printf("    DemoActive: YES | CameraMode(+0x10): %d (%s) | FollowedID(+0x08): %d\n",
 					demoSt.CameraMode, modeStr, demoSt.FollowedPlayerID)
+				if game.IsValidUserAddr(demoSt.FreeCamPtr) {
+					if fcPos, errFC := att.Reader.ReadVector3(demoSt.FreeCamPtr + game.OffObjectPos); errFC == nil && math3d.IsValidVec3(fcPos) {
+						fmt.Printf("    FreeCam Pos (+0xC8): (%.2f, %.2f, %.2f)\n", fcPos.X, fcPos.Y, fcPos.Z)
+					}
+					if *scanFreeCamFlag && !didScanFreeCam {
+						dumpFreeCamProbe(att.Reader, demoSt.FreeCamPtr)
+						didScanFreeCam = true
+					}
+				}
 			} else {
 				fmt.Printf("    DemoActive: NO\n")
-			}
-
-			if sp, ok := att.ReadPlaybackSpeed(); ok {
-				fmt.Printf("    Playback Speed: %.2fx (%.0f%%) via TimeManager(+0x1C)\n", sp, sp*100.0)
 			}
 
 			activeCam, cam := att.ReadCamera(renderer)

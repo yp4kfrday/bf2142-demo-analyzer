@@ -150,6 +150,25 @@ func (m *MemoryReader) WriteFloat32(addr uint32, val float32) error {
 	return m.WriteRaw(addr, buf[:])
 }
 
+func (m *MemoryReader) WriteVector3(addr uint32, v math3d.Vector3) error {
+	var buf [12]byte
+	binary.LittleEndian.PutUint32(buf[0:4], math.Float32bits(v.X))
+	binary.LittleEndian.PutUint32(buf[4:8], math.Float32bits(v.Y))
+	binary.LittleEndian.PutUint32(buf[8:12], math.Float32bits(v.Z))
+	return m.WriteRaw(addr, buf[:])
+}
+
+func (m *MemoryReader) WriteMatrix4x4(addr uint32, mat [4][4]float32) error {
+	var buf [64]byte
+	for row := 0; row < 4; row++ {
+		for col := 0; col < 4; col++ {
+			offset := (row*4 + col) * 4
+			binary.LittleEndian.PutUint32(buf[offset:offset+4], math.Float32bits(mat[row][col]))
+		}
+	}
+	return m.WriteRaw(addr, buf[:])
+}
+
 func (m *MemoryReader) ReadUint8(addr uint32) (byte, error) {
 	var buf [1]byte
 	if err := m.ReadRaw(addr, buf[:]); err != nil {

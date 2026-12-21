@@ -105,11 +105,121 @@ func (a *Attachment) ReadDemoState() DemoState {
 	} else {
 		st.FollowedPlayerID = -1
 	}
+	if fcWrap, errW := a.Reader.ReadUint32(replayCam + OffReplayCamFreeCamPtr); errW == nil && IsValidUserAddr(fcWrap) {
+		if fcObj, errO := a.Reader.ReadUint32(fcWrap + OffObjPtrTarget); errO == nil && IsValidUserAddr(fcObj) {
+			st.FreeCamPtr = fcObj
+		}
+	}
 	return st
 }
 
+// SetDemoCameraMode sets ReplayCamera+0x10 (0 = FreeCam, 1 = FollowPlayer).
+func (a *Attachment) SetDemoCameraMode(mode int32) error {
+	if a == nil || a.Reader == nil || !a.CanWrite {
+		return fmt.Errorf("process write access unavailable")
+	}
+	st := a.ReadDemoState()
+	if !st.DemoActive || !IsValidUserAddr(st.ReplayCamPtr) {
+		return fmt.Errorf("BattleRecorder demo camera not active")
+	}
+	return a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamMode, mode)
+}
+
+// ApplyFirstPersonPOV positions BattleRecorder's FreeCamera + ActiveCamera at the target's
+// eye position shifted forward along LookDir to avoid helmet/head clipping.
+// Requires local demo playback (DemoActive == true) and process write access.
+func (a *Attachment) ApplyFirstPersonPOV(st DemoState, activeCam uint32, target *PlayerInfo, forwardOffset float32) error {
+	if a == nil || a.Reader == nil || !a.CanWrite {
+		return fmt.Errorf("write access unavailable")
+	}
+	if !st.DemoActive || !IsValidUserAddr(st.ReplayCamPtr) {
+		return fmt.Errorf("demo not active")
+	}
+	if target == nil || !target.IsAlive || !target.HasPose {
+		return fmt.Errorf("target pose unavailable")
+	}
+
+	fwd := math3d.Vec3Normalize(target.LookDir)
+	if fwd.X == 0 && fwd.Y == 0 && fwd.Z == 0 {
+		return fmt.Errorf("invalid look direction")
+	}
+
+	povPos := math3d.Vector3{
+		X: target.EyePos.X + fwd.X*forwardOffset,
+		Y: target.EyePos.Y + fwd.Y*forwardOffset,
+		Z: target.EyePos.Z + fwd.Z*forwardOffset,
+	}
+	worldMat, viewMat, ok := math3d.BuildCameraMatrices(povPos, fwd)
+	if !ok {
+		return fmt.Errorf("failed to build POV matrices")
+	}
+
+	// Keep FollowedPlayerID pinned to target so BF2142 continues updating target's CViewMatrix,
+	// while using FreeCam mode (0) so the 3rd-person orbit controller does not snap the camera back.
+	if st.FollowedPlayerID != target.ID {
+		_ = a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamFollowedID, target.ID)
+	}
+	if st.CameraMode != 0 {
+		if err := a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamMode, 0); err != nil {
+			return err
+		}
+	}
+
+	var firstErr error
+	if IsValidUserAddr(st.FreeCamPtr) {
+		if err := a.Reader.WriteMatrix4x4(st.FreeCamPtr+OffObjectWorldMat, worldMat); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := a.Reader.WriteMatrix4x4(st.ReplayCamPtr+OffReplayCamMatrix, worldMat); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if IsValidUserAddr(activeCam) {
+		_ = a.Reader.WriteMatrix4x4(activeCam+OffCamWorldMat, worldMat)
+		_ = a.Reader.WriteMatrix4x4(activeCam+OffCamViewMat, viewMat)
+	}
+	return firstErr
+}
+
+// DesiredDemoCamMode returns the target ReplayCamera+0x10 mode when switching followed player.
+// When keepFreeCam is true (POV active), CameraMode stays 0 (FreeCam) to avoid a 1-frame snap to FollowPlayer.
+func DesiredDemoCamMode(currentMode int32, keepFreeCam bool) (nextMode int32, shouldWrite bool) {
+	if keepFreeCam {
+		if currentMode != 0 {
+			return 0, true
+		}
+		return 0, false
+	}
+	if currentMode == 0 {
+		return 1, true
+	}
+	return currentMode, false
+}
+
+// StepPOVOffset adjusts the POV forward offset in meters:
+// fine 0.05m steps in [0.00..1.00m] for infantry helmet clearance,
+// and 0.25m steps in (1.00..4.00m] for vehicles/turrets.
+func StepPOVOffset(cur float32, dir int) float32 {
+	if dir > 0 {
+		if cur >= 1.0-1e-4 {
+			cur += 0.25
+		} else {
+			cur += 0.05
+		}
+	} else if dir < 0 {
+		if cur > 1.0+1e-4 {
+			cur -= 0.25
+		} else {
+			cur -= 0.05
+		}
+	}
+	cur = math3d.ClampF32(cur, 0.0, 4.0)
+	return float32(math.Round(float64(cur)*100.0) / 100.0)
+}
+
 // SetDemoFollowPlayer performs a one-shot write to ReplayCamera to switch BattleRecorder's spectated player.
-func (a *Attachment) SetDemoFollowPlayer(playerID int32) error {
+// When keepFreeCam is true (POV active), CameraMode remains 0 (FreeCam) without a 1-frame FollowPlayer flash.
+func (a *Attachment) SetDemoFollowPlayer(playerID int32, keepFreeCam bool) error {
 	if a == nil || a.Reader == nil || !a.CanWrite {
 		return fmt.Errorf("process write access unavailable")
 	}
@@ -120,48 +230,30 @@ func (a *Attachment) SetDemoFollowPlayer(playerID int32) error {
 	if err := a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamFollowedID, playerID); err != nil {
 		return err
 	}
-	if st.CameraMode == 0 {
-		if err := a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamMode, 1); err != nil {
+	if nextMode, writeMode := DesiredDemoCamMode(st.CameraMode, keepFreeCam); writeMode {
+		if err := a.Reader.WriteInt32(st.ReplayCamPtr+OffReplayCamMode, nextMode); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ReadPlaybackSpeed reads the current demo playback speed multiplier.
-func (a *Attachment) ReadPlaybackSpeed() (float32, bool) {
-	if a == nil || a.Reader == nil || a.BF2142Base == 0 {
-		return 1.0, false
-	}
-	timeMgrPtrAddr := a.BF2142Base + OffTimeManagerStatic
-	timeMgr, err := a.Reader.ReadUint32(timeMgrPtrAddr)
-	if err != nil || !IsValidUserAddr(timeMgr) {
-		return 1.0, false
-	}
-	sp, errS := a.Reader.ReadFloat32(timeMgr + OffTimeMgrSpeed)
-	if errS != nil || !math3d.IsFiniteFloat(sp) || sp <= 0.01 {
-		return 1.0, false
-	}
-	return sp, true
-}
-
-// SetPlaybackSpeed sets the demo playback speed multiplier via TimeManager (+0x1C).
-func (a *Attachment) SetPlaybackSpeed(speed float32) error {
-	if a == nil || a.Reader == nil || !a.CanWrite || a.BF2142Base == 0 {
-		return fmt.Errorf("write access unavailable")
-	}
-	timeMgrPtrAddr := a.BF2142Base + OffTimeManagerStatic
-	timeMgr, err := a.Reader.ReadUint32(timeMgrPtrAddr)
-	if err != nil || !IsValidUserAddr(timeMgr) {
-		return fmt.Errorf("TimeManager unavailable")
-	}
-	return a.Reader.WriteFloat32(timeMgr+OffTimeMgrSpeed, speed)
-}
-
 func isDefaultDeadPos(v math3d.Vector3) bool {
 	isZero := math.Abs(float64(v.X)) < 0.05 && math.Abs(float64(v.Y)) < 0.05 && math.Abs(float64(v.Z)) < 0.05
 	isOrigin1 := math.Abs(float64(v.X)) < 0.05 && math.Abs(float64(v.Y-1.0)) < 0.05 && math.Abs(float64(v.Z)) < 0.05
 	return isZero || isOrigin1
+}
+
+func isValidWorldPos(p math3d.Vector3) bool {
+	if !math3d.IsValidVec3(p) || isDefaultDeadPos(p) {
+		return false
+	}
+	// Rotation matrix rows and unit vectors have all components <= 1.05.
+	// Map coordinates in BF2142 are never inside a 1-meter cube around origin.
+	if math.Abs(float64(p.X)) <= 1.05 && math.Abs(float64(p.Y)) <= 1.05 && math.Abs(float64(p.Z)) <= 1.05 {
+		return false
+	}
+	return true
 }
 
 func (a *Attachment) readValidObject(wrapperPtrAddr uint32) (objPtr uint32, flags byte, pos math3d.Vector3, valid bool) {
@@ -178,12 +270,7 @@ func (a *Attachment) readValidObject(wrapperPtrAddr uint32) (objPtr uint32, flag
 		return obj, fl, math3d.Vector3{}, false
 	}
 	p, errP := a.Reader.ReadVector3(obj + OffObjectPos)
-	if errP != nil || !math3d.IsValidVec3(p) || isDefaultDeadPos(p) {
-		return obj, fl, math3d.Vector3{}, false
-	}
-	// Rotation matrix rows and unit vectors have all components <= 1.05.
-	// Map coordinates in BF2142 are never inside a 1-meter cube around origin.
-	if math.Abs(float64(p.X)) <= 1.05 && math.Abs(float64(p.Y)) <= 1.05 && math.Abs(float64(p.Z)) <= 1.05 {
+	if errP != nil || !isValidWorldPos(p) {
 		return obj, fl, math3d.Vector3{}, false
 	}
 	return obj, fl, p, true
@@ -225,8 +312,9 @@ func (a *Attachment) ReadPlayers(playerMgr uint32, camPos math3d.Vector3, useNam
 		if errP == nil && IsValidUserAddr(playerPtr) && !visitedPlayers[playerPtr] {
 			visitedPlayers[playerPtr] = true
 			pidVal, errID := a.Reader.ReadInt32(playerPtr + OffPlayerID)
-			if errID != nil {
-				pidVal = int32(i)
+			if errID != nil || pidVal < 0 || pidVal > 4096 {
+				curr, _ = a.Reader.ReadUint32(curr)
+				continue
 			}
 			if visitedIDs[pidVal] {
 				curr, _ = a.Reader.ReadUint32(curr)
@@ -300,7 +388,7 @@ func (a *Attachment) ReadPlayers(playerMgr uint32, camPos math3d.Vector3, useNam
 				}
 			}
 
-			// Read CSoldier (CPlayer + 0x80 -> +0x04 or direct, pos at +0xC8 or Nametag Comp +0x314 -> +0x60)
+			// Read CSoldier (CPlayer + 0x80 -> +0x04, pos at +0xC8)
 			soldierPtr, soldierFlags, soldierPos, hasSoldier := a.readValidObject(playerPtr + OffPlayerSoldierPtr)
 
 			// Secondary / PCO position: CPlayer + 0x88
@@ -316,6 +404,9 @@ func (a *Attachment) ReadPlayers(playerMgr uint32, camPos math3d.Vector3, useNam
 			}
 
 			// Primary world position:
+			// Do NOT discard valid CSoldier/PCO world coordinates when they differ from CViewMatrix + 0xF8;
+			// in BattleRecorder demos, CViewMatrix only updates for the currently followed player,
+			// whereas CSoldier + 0xC8 updates in real time for all spawned players on the map.
 			var worldPos math3d.Vector3
 			hasWorldPos := false
 			if inVeh && hasPco {
@@ -327,12 +418,6 @@ func (a *Attachment) ReadPlayers(playerMgr uint32, camPos math3d.Vector3, useNam
 			} else if hasPco {
 				worldPos = pcoPos
 				hasWorldPos = true
-			}
-
-			// Validate CSoldier/CObject position against known CViewMatrix EyePos (+0xF8).
-			// If distance between worldPos and eyePos exceeds 15m, CObject pos offset is wrong or stale.
-			if hasWorldPos && hasPose && math3d.Vec3Dist(worldPos, eyePos) > 15.0 {
-				hasWorldPos = false
 			}
 
 			// Alive status verified from ReplayCamera (0x005F9E86): CPlayer+0xD5 != 0 && (hasWorldPos || hasPose)

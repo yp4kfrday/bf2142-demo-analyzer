@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 
 	"demoanalyzer/internal/aim"
@@ -13,12 +17,20 @@ import (
 	"demoanalyzer/internal/ui"
 )
 
+func exeRelativePath(filename string) string {
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(exe), filename)
+	}
+	return filename
+}
+
 func main() {
 	runtime.LockOSThread()
 
+	crashLogPath := exeRelativePath("crash.log")
 	defer func() {
 		if r := recover(); r != nil {
-			f, err := os.OpenFile("crash.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			f, err := os.OpenFile(crashLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 			if err == nil {
 				fmt.Fprintf(f, "[%s] PANIC: %v\n", time.Now().Format("2006-01-02 15:04:05"), r)
 				buf := make([]byte, 16384)
@@ -33,6 +45,9 @@ func main() {
 
 	targetIdFlag := flag.Int("target", -1, "Initial target player ID (CPlayer+0xB8)")
 	flag.Parse()
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 
 	fmt.Println("====================================================")
 	fmt.Println("      BF2142 v1.51 External Demo Analyzer           ")
@@ -54,11 +69,13 @@ func main() {
 	var borderless ui.BorderlessState
 	defer borderless.Restore()
 
-	aimLogFile, errLog := os.OpenFile("aim_log.txt", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	aimLogPath := exeRelativePath("aim_log.txt")
+	aimLogFile, errLog := os.OpenFile(aimLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if errLog != nil {
-		fmt.Printf("[!] Warning: failed to open aim_log.txt: %v\n", errLog)
+		fmt.Printf("[!] Warning: failed to open %s: %v\n", aimLogPath, errLog)
 	} else {
 		defer aimLogFile.Close()
+		fmt.Printf("[+] Aim log: %s\n", aimLogPath)
 		fmt.Fprintf(aimLogFile, "\n[%s] === BF2142 Demo Analyzer Started ===\n", time.Now().Format("2006-01-02 15:04:05"))
 	}
 	analyzer := aim.NewAimAnalyzer(aimLogFile)
@@ -68,14 +85,18 @@ func main() {
 	showHelp := false
 	scoreboardOpen := false
 
-	speedPresets := []float32{0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0}
-	speedIdx := 2 // default 1.0 (100%)
+	povEnabled := false
+	povForwardOffset := float32(0.40) // default 0.40m forward along LookDir to clear helmet/head
+	povRestoreCamMode := int32(1)
 
 	laserMode := 0 // 0: Target Beam, 1: Target Dot, 2: Off
 	laserLength := float32(40.0)
+	radarMode := 0 // 0: Full Map, 1: Target View, 2: Off
 	fovScale := float32(1.0)
 
 	selectedTargetID := int32(*targetIdFlag)
+	selectedTargetAddr := uint32(0)
+	selectedTargetName := ""
 	hasSelectedTarget := *targetIdFlag >= 0
 	lastDemoFollowID := int32(-1)
 	hasLastDemoFollow := false
@@ -83,12 +104,24 @@ func main() {
 	scoreboardCursorIdx := 0
 	var lastRowHits []ui.ScoreboardRowHit
 	var lastFlatOrder []int32
-	borderlessMsg := ""
-	borderlessMsgUntil := time.Time{}
+	statusMsg := ""
+	statusMsgUntil := time.Time{}
+
+	setStatusMsg := func(msg string) {
+		statusMsg = msg
+		statusMsgUntil = time.Now().Add(3 * time.Second)
+	}
 
 	var att *game.Attachment
 	defer func() {
 		if att != nil {
+			if povEnabled {
+				if povRestoreCamMode != 0 && hasSelectedTarget {
+					_ = att.SetDemoFollowPlayer(selectedTargetID, false)
+				} else {
+					_ = att.SetDemoCameraMode(povRestoreCamMode)
+				}
+			}
 			att.Close()
 		}
 	}()
@@ -116,6 +149,9 @@ func main() {
 	fmt.Println("    [Insert]      - Toggle HUD & Alignment frame")
 	fmt.Println("    [Tab]         - Toggle interactive Scoreboard (Click / Up+Down+Enter)")
 	fmt.Println("    [PageUp/Down] - Next/Prev Alive Target (switches BattleRecorder camera)")
+	fmt.Println("    [F5]          - Radar / Minimap mode (Full Map -> Target View -> Off)")
+	fmt.Println("    [F6]          - Toggle First-Person View (POV / Eye-Cam)")
+	fmt.Println("    [ [ / ] ]     - Adjust POV forward offset (0.00..4.00m: 0.05m infantry / 0.25m vehicle)")
 	fmt.Println("    [F7]          - Laser mode (Target Beam -> Target Dot -> Off)")
 	fmt.Println("    [F8 / F9]     - Laser length -/+ 10m (20..300m)")
 	fmt.Println("    [F11]         - Reset Aim Analyzer stats (aim_log.txt)")
@@ -127,6 +163,13 @@ func main() {
 	badMgrFrames := 0
 
 	for overlay.PumpMessages() {
+		select {
+		case <-ctx.Done():
+			fmt.Println("\n[*] Interrupt signal received, restoring cleanly...")
+			return
+		default:
+		}
+
 		// Attach or verify BF2142.exe alive
 		if att == nil || !att.Reader.IsProcessAlive() {
 			if att != nil {
@@ -134,6 +177,7 @@ func main() {
 				borderless.Restore()
 				att.Close()
 				att = nil
+				povEnabled = false
 			}
 			hideOverlay()
 			nextAtt, err := game.TryAttach()
@@ -203,6 +247,18 @@ func main() {
 		if keys.IsPressed(ui.VK_INSERT) {
 			showHUD = !showHUD
 		}
+		if keys.IsPressed(ui.VK_F5) {
+			radarMode = (radarMode + 1) % 3
+		}
+		togglePOV := keys.IsPressed(ui.VK_F6)
+		if keys.IsPressed(ui.VK_OEM_4) { // [
+			povForwardOffset = game.StepPOVOffset(povForwardOffset, -1)
+			setStatusMsg(fmt.Sprintf("POV Offset: +%.2fm", povForwardOffset))
+		}
+		if keys.IsPressed(ui.VK_OEM_6) { // ]
+			povForwardOffset = game.StepPOVOffset(povForwardOffset, +1)
+			setStatusMsg(fmt.Sprintf("POV Offset: +%.2fm", povForwardOffset))
+		}
 		if keys.IsPressed(ui.VK_F7) {
 			laserMode = (laserMode + 1) % 3
 		}
@@ -219,8 +275,7 @@ func main() {
 			}
 		}
 		if keys.IsPressed(ui.VK_F12) {
-			borderlessMsg = borderless.Toggle(att.CachedHwnd)
-			borderlessMsgUntil = time.Now().Add(3 * time.Second)
+			setStatusMsg(borderless.Toggle(att.CachedHwnd))
 		}
 		if keys.IsPressed(ui.VK_OEM_PLUS) || keys.IsPressed(ui.VK_ADD) {
 			fovScale = math3d.ClampF32(fovScale+0.02, 0.4, 2.5)
@@ -231,12 +286,40 @@ func main() {
 
 		// Resolve pointers & read Camera / Players / Native Demo State
 		_, playerMgr, renderer := att.ResolveManagers()
-		_, cam := att.ReadCamera(renderer)
+		activeCam, cam := att.ReadCamera(renderer)
 		if cam.VpWidth <= 100 || cam.VpHeight <= 100 {
 			cam.VpWidth = float32(overlay.CurW)
 			cam.VpHeight = float32(overlay.CurH)
 		}
 		demoState := att.ReadDemoState()
+
+		if togglePOV {
+			if !povEnabled {
+				if !att.CanWrite {
+					setStatusMsg("POV: No Write Access")
+				} else if !demoState.DemoActive {
+					setStatusMsg("POV: Demo Not Active")
+				} else {
+					if demoState.CameraMode != 0 {
+						povRestoreCamMode = demoState.CameraMode
+					} else {
+						povRestoreCamMode = 1
+					}
+					povEnabled = true
+					setStatusMsg(fmt.Sprintf("POV ON (+%.2fm)", povForwardOffset))
+				}
+			} else {
+				povEnabled = false
+				if demoState.DemoActive {
+					if povRestoreCamMode != 0 && hasSelectedTarget {
+						_ = att.SetDemoFollowPlayer(selectedTargetID, false)
+					} else {
+						_ = att.SetDemoCameraMode(povRestoreCamMode)
+					}
+				}
+				setStatusMsg("POV OFF")
+			}
+		}
 
 		plist := att.ReadPlayers(playerMgr, cam.Pos, true)
 		if plist.ValidList {
@@ -253,6 +336,7 @@ func main() {
 
 		// Handle Scoreboard input (Clicks & Up/Down/Enter)
 		targetChanged := false
+		resetReason := ""
 		userSwitchedCam := false
 		if scoreboardOpen {
 			pt, dbl := ui.PopPendingClick()
@@ -261,8 +345,11 @@ func main() {
 					if pt.X >= hit.Rect.Left && pt.X <= hit.Rect.Right && pt.Y >= hit.Rect.Top && pt.Y <= hit.Rect.Bottom {
 						if !hasSelectedTarget || selectedTargetID != hit.PlayerID {
 							selectedTargetID = hit.PlayerID
+							selectedTargetAddr = 0
+							selectedTargetName = hit.Name
 							hasSelectedTarget = true
 							targetChanged = true
+							resetReason = "TARGET SWITCH"
 						}
 						userSwitchedCam = true
 						if dbl {
@@ -287,8 +374,11 @@ func main() {
 					pickID := lastFlatOrder[scoreboardCursorIdx]
 					if !hasSelectedTarget || selectedTargetID != pickID {
 						selectedTargetID = pickID
+						selectedTargetAddr = 0
+						selectedTargetName = ""
 						hasSelectedTarget = true
 						targetChanged = true
+						resetReason = "TARGET SWITCH"
 					}
 					userSwitchedCam = true
 					closeScoreboard(true)
@@ -315,8 +405,11 @@ func main() {
 				}
 				if selectedTargetID != alivePlayers[aliveIdx].ID {
 					selectedTargetID = alivePlayers[aliveIdx].ID
+					selectedTargetAddr = alivePlayers[aliveIdx].Addr
+					selectedTargetName = alivePlayers[aliveIdx].Name
 					hasSelectedTarget = true
 					targetChanged = true
+					resetReason = "TARGET SWITCH"
 				}
 				userSwitchedCam = true
 			}
@@ -328,8 +421,11 @@ func main() {
 				}
 				if selectedTargetID != alivePlayers[aliveIdx].ID {
 					selectedTargetID = alivePlayers[aliveIdx].ID
+					selectedTargetAddr = alivePlayers[aliveIdx].Addr
+					selectedTargetName = alivePlayers[aliveIdx].Name
 					hasSelectedTarget = true
 					targetChanged = true
+					resetReason = "TARGET SWITCH"
 				}
 				userSwitchedCam = true
 			}
@@ -337,16 +433,19 @@ func main() {
 
 		// One-shot BattleRecorder camera switch on Tab/PgUp/PgDn, OR sync Target when user uses Space/LMB in BF2142
 		if userSwitchedCam && hasSelectedTarget {
-			if err := att.SetDemoFollowPlayer(selectedTargetID); err == nil {
+			if err := att.SetDemoFollowPlayer(selectedTargetID, povEnabled); err == nil {
 				lastDemoFollowID = selectedTargetID
 				hasLastDemoFollow = true
 			}
-		} else if demoState.DemoActive && demoState.CameraMode != 0 && demoState.FollowedPlayerID >= 0 {
+		} else if !povEnabled && demoState.DemoActive && demoState.CameraMode != 0 && demoState.FollowedPlayerID >= 0 {
 			if !hasLastDemoFollow || demoState.FollowedPlayerID != lastDemoFollowID {
 				if !hasSelectedTarget || selectedTargetID != demoState.FollowedPlayerID {
 					selectedTargetID = demoState.FollowedPlayerID
+					selectedTargetAddr = 0
+					selectedTargetName = ""
 					hasSelectedTarget = true
 					targetChanged = true
+					resetReason = "TARGET SWITCH"
 				}
 				lastDemoFollowID = demoState.FollowedPlayerID
 				hasLastDemoFollow = true
@@ -354,36 +453,83 @@ func main() {
 		}
 
 		// Fallback initial target bootstrap if not already set from BattleRecorder
-		if !hasSelectedTarget {
+		if !hasSelectedTarget && plist.ValidList {
 			if len(alivePlayers) > 0 {
 				selectedTargetID = alivePlayers[0].ID
+				selectedTargetAddr = alivePlayers[0].Addr
+				selectedTargetName = alivePlayers[0].Name
 				hasSelectedTarget = true
 				targetChanged = true
+				resetReason = "INITIAL TARGET"
 			} else if len(allPlayers) > 0 {
 				selectedTargetID = allPlayers[0].ID
+				selectedTargetAddr = allPlayers[0].Addr
+				selectedTargetName = allPlayers[0].Name
 				hasSelectedTarget = true
 				targetChanged = true
+				resetReason = "INITIAL TARGET"
 			}
 		}
 
+		// Bind target by stable CPlayer+0xB8 ID first, with CPlayer* pointer fallback
 		var targetPlayer *game.PlayerInfo
-		for i := range allPlayers {
-			if allPlayers[i].ID == selectedTargetID {
-				targetPlayer = &allPlayers[i]
-				break
+		if hasSelectedTarget {
+			for i := range allPlayers {
+				if allPlayers[i].ID == selectedTargetID {
+					targetPlayer = &allPlayers[i]
+					break
+				}
+			}
+			if targetPlayer == nil && selectedTargetAddr != 0 {
+				for i := range allPlayers {
+					if allPlayers[i].Addr == selectedTargetAddr {
+						targetPlayer = &allPlayers[i]
+						selectedTargetID = targetPlayer.ID
+						break
+					}
+				}
+			}
+			if targetPlayer != nil {
+				selectedTargetAddr = targetPlayer.Addr
+				if targetPlayer.Name != "" {
+					selectedTargetName = targetPlayer.Name
+				}
 			}
 		}
 
-		if keys.IsPressed(ui.VK_F11) || targetChanged {
-			tName := fmt.Sprintf("ID %d", selectedTargetID)
-			if targetPlayer != nil {
+		manualReset := keys.IsPressed(ui.VK_F11)
+		if manualReset || targetChanged {
+			tName := selectedTargetName
+			if targetPlayer != nil && targetPlayer.Name != "" {
 				tName = targetPlayer.Name
 			}
-			analyzer.Reset(tName)
+			if tName == "" {
+				tName = fmt.Sprintf("ID %d", selectedTargetID)
+			}
+			if manualReset {
+				resetReason = "MANUAL RESET (F11)"
+			}
+			analyzer.Reset(selectedTargetID, tName, resetReason)
+		}
+
+		// Apply First-Person POV camera override when enabled and target has a live pose
+		povActive := false
+		if povEnabled && demoState.DemoActive && targetPlayer != nil && targetPlayer.IsAlive && targetPlayer.HasPose {
+			if err := att.ApplyFirstPersonPOV(demoState, activeCam, targetPlayer, povForwardOffset); err == nil {
+				povActive = true
+				// Re-read camera matrices so any overlay elements match the updated POV frame
+				_, cam = att.ReadCamera(renderer)
+				if cam.VpWidth <= 100 || cam.VpHeight <= 100 {
+					cam.VpWidth = float32(overlay.CurW)
+					cam.VpHeight = float32(overlay.CurH)
+				}
+			}
 		}
 
 		closestEnemy, _, minAngle, closestDist := aim.FindClosestEnemy(targetPlayer, alivePlayers)
-		analyzer.ProcessFrame(targetPlayer, closestEnemy, minAngle, closestDist)
+		if plist.ValidList {
+			analyzer.ProcessFrame(targetPlayer, closestEnemy, minAngle, closestDist)
+		}
 
 		// Render Frame
 		hdc, old := backbuffer.BeginFrame(gdi, overlay.CurW, overlay.CurH)
@@ -392,15 +538,25 @@ func main() {
 			ui.RenderAlignmentFrame(hdc, gdi, overlay.CurW, overlay.CurH)
 		}
 
-		ui.RenderLasers(hdc, gdi, uiScale, &cam, alivePlayers, hasSelectedTarget, selectedTargetID,
-			laserMode, laserLength, overlay.CurW, overlay.CurH, fovScale)
+		if povActive {
+			// In POV mode, hide distracting target laser/markers and draw a clean center crosshair
+			ui.RenderPOVCrosshair(hdc, gdi, overlay.CurW, overlay.CurH, uiScale)
+		} else {
+			ui.RenderLasers(hdc, gdi, uiScale, &cam, alivePlayers, hasSelectedTarget, selectedTargetID,
+				laserMode, laserLength, overlay.CurW, overlay.CurH, fovScale)
+		}
+
+		ui.RenderRadar(hdc, gdi, uiScale, overlay.CurW, overlay.CurH,
+			&cam, alivePlayers, targetPlayer, radarMode)
 
 		if showHUD {
 			ui.RenderHUD(hdc, gdi, uiScale, overlay.CurW,
-				&cam, demoState, speedPresets[speedIdx],
-				targetPlayer, closestEnemy, minAngle, closestDist, analyzer,
-				laserMode, laserLength,
-				borderless.Active, borderlessMsg, borderlessMsgUntil)
+				&cam, demoState,
+				targetPlayer, closestEnemy, selectedTargetID, selectedTargetName,
+				minAngle, closestDist, analyzer,
+				laserMode, laserLength, radarMode,
+				povEnabled, povActive, povForwardOffset,
+				borderless.Active, statusMsg, statusMsgUntil)
 		}
 
 		if showHelp {
@@ -418,7 +574,11 @@ func main() {
 		}
 
 		backbuffer.PresentAndRestore(overlay.CurW, overlay.CurH, old)
-		time.Sleep(16 * time.Millisecond)
+		if povActive {
+			time.Sleep(8 * time.Millisecond)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 
 	fmt.Println("[*] Overlay exited cleanly.")

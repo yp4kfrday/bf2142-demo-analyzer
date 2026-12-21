@@ -15,6 +15,22 @@ type ScoreboardRowHit struct {
 	Name     string
 }
 
+// TruncateNick safely truncates UTF-8 nicknames by rune count so Cyrillic/multi-byte
+// characters are never split mid-sequence.
+func TruncateNick(nick string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(nick)
+	if len(runes) <= maxRunes {
+		return nick
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
 func RenderScoreboard(
 	hdc uintptr, gdi *GDICache, uiScale float32,
 	curW, curH int32,
@@ -181,9 +197,7 @@ func RenderScoreboard(
 			if isTarget {
 				nick = "> " + nick
 			}
-			if len(nick) > 22 {
-				nick = nick[:21] + "…"
-			}
+			nick = TruncateNick(nick, 22)
 			DrawTextShadow(hdc, nick, cx+math3d.ScaleI32(68, uiScale), ry+2, nameColor)
 			DrawTextShadow(hdc, fmt.Sprintf("%d/%d", p.Kills, p.Deaths), cx+colW-math3d.ScaleI32(86, uiScale), ry+2, RGB(215, 225, 235))
 			DrawTextShadow(hdc, fmt.Sprintf("%d", p.Score), cx+colW-math3d.ScaleI32(38, uiScale), ry+2, RGB(240, 240, 240))

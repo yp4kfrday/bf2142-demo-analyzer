@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"time"
 	"unsafe"
 
@@ -14,6 +15,44 @@ func RenderAlignmentFrame(hdc uintptr, gdi *GDICache, curW, curH int32) {
 	procSelectObject.Call(hdc, gdi.PenGreenBorder)
 	procSelectObject.Call(hdc, gdi.NullBrush)
 	procRectangle.Call(hdc, 0, 0, uintptr(curW), uintptr(curH))
+}
+
+// RenderPOVCrosshair draws a crisp center crosshair during active First-Person POV mode.
+func RenderPOVCrosshair(hdc uintptr, gdi *GDICache, curW, curH int32, uiScale float32) {
+	cx := curW / 2
+	cy := curH / 2
+	gap := math3d.ScaleI32(4, uiScale)
+	arm := math3d.ScaleI32(10, uiScale)
+	if gap < 3 {
+		gap = 3
+	}
+	if arm < 7 {
+		arm = 7
+	}
+
+	drawCross := func(ox, oy int32, pen uintptr) {
+		procSelectObject.Call(hdc, pen)
+		// Left
+		procMoveToEx.Call(hdc, uintptr(cx-gap-arm+ox), uintptr(cy+oy), 0)
+		procLineTo.Call(hdc, uintptr(cx-gap+ox), uintptr(cy+oy))
+		// Right
+		procMoveToEx.Call(hdc, uintptr(cx+gap+ox), uintptr(cy+oy), 0)
+		procLineTo.Call(hdc, uintptr(cx+gap+arm+ox), uintptr(cy+oy))
+		// Top
+		procMoveToEx.Call(hdc, uintptr(cx+ox), uintptr(cy-gap-arm+oy), 0)
+		procLineTo.Call(hdc, uintptr(cx+ox), uintptr(cy-gap+oy))
+		// Bottom
+		procMoveToEx.Call(hdc, uintptr(cx+ox), uintptr(cy+gap+oy), 0)
+		procLineTo.Call(hdc, uintptr(cx+ox), uintptr(cy+gap+arm+oy))
+	}
+
+	drawCross(1, 1, gdi.PenShadow)
+	drawCross(0, 0, gdi.PenCrosshair)
+
+	// Center 1px pip
+	procSelectObject.Call(hdc, gdi.PenCrosshair)
+	procMoveToEx.Call(hdc, uintptr(cx), uintptr(cy), 0)
+	procLineTo.Call(hdc, uintptr(cx+1), uintptr(cy+1))
 }
 
 // RenderLasers renders 1px laser beam / endpoint strictly for the spectated target.
@@ -82,8 +121,8 @@ func RenderLasers(
 
 // RenderHelpPanel displays a centered dark card with all active hotkeys in Russian UTF-16.
 func RenderHelpPanel(hdc uintptr, gdi *GDICache, curW, curH int32, uiScale float32) {
-	cardW := math3d.ScaleI32(480, uiScale)
-	cardH := math3d.ScaleI32(310, uiScale)
+	cardW := math3d.ScaleI32(510, uiScale)
+	cardH := math3d.ScaleI32(360, uiScale)
 	if cardW > curW-40 {
 		cardW = curW - 40
 	}
@@ -130,6 +169,9 @@ func RenderHelpPanel(hdc uintptr, gdi *GDICache, curW, curH int32, uiScale float
 	helps := []keyHelp{
 		{"Tab", "Таблица игроков и переключение камеры"},
 		{"PgUp / PgDn", "Следующий / предыдущий живой игрок"},
+		{"F5", "Радар / миникарта (Все -> Обзор цели -> Выкл)"},
+		{"F6", "Вид от 1-го лица (POV / Eye-Cam) Вкл/Выкл"},
+		{"[ / ]", "Смещение POV вперёд (0.00..4.00м: пехота/техника)"},
 		{"F7", "Лазер цели (Луч -> Точка -> Выкл)"},
 		{"F8 / F9", "Длина лазера (-/+ 10м)"},
 		{"F11", "Сброс статистики Aim-анализатора"},
@@ -153,11 +195,13 @@ func RenderHUD(
 	curW int32,
 	cam *math3d.CameraData,
 	demoState game.DemoState,
-	playbackSpeed float32,
 	targetPlayer, closestEnemy *game.PlayerInfo,
+	selectedTargetID int32, selectedTargetName string,
 	minAngle, closestDist float32,
 	analyzer *aim.AimAnalyzer,
 	laserMode int, laserLength float32,
+	radarMode int,
+	povEnabled bool, povActive bool, povOffset float32,
 	borderlessActive bool,
 	borderlessMsg string, borderlessMsgUntil time.Time,
 ) {
@@ -168,7 +212,13 @@ func RenderHUD(
 	hudY := math3d.ScaleI32(10, uiScale)
 
 	camModeTag := "Free"
-	if demoState.DemoActive {
+	if povEnabled {
+		if povActive {
+			camModeTag = fmt.Sprintf("POV(+%.2fm)", povOffset)
+		} else {
+			camModeTag = fmt.Sprintf("POV-WAIT(+%.2fm)", povOffset)
+		}
+	} else if demoState.DemoActive {
 		if demoState.CameraMode != 0 {
 			camModeTag = "Follow"
 		}
@@ -180,15 +230,19 @@ func RenderHUD(
 	targetColor := RGB(255, 255, 255)
 	if targetPlayer != nil {
 		status := "LIVE"
-		if !targetPlayer.IsAlive {
-			status = "DEAD"
-			targetColor = RGB(255, 130, 110)
+		if !targetPlayer.IsAlive || !targetPlayer.HasPose {
+			status = "WAITING RESPAWN"
+			targetColor = RGB(255, 160, 100)
 		} else if targetPlayer.InVehicle {
 			status = "VEH"
 		}
 		targetText = fmt.Sprintf("[%d] %s T%d %s | %d/%d | Cam:%s",
 			targetPlayer.ID, targetPlayer.Name, targetPlayer.Team, status,
 			targetPlayer.Kills, targetPlayer.Deaths, camModeTag)
+	} else if selectedTargetID >= 0 && selectedTargetName != "" {
+		targetColor = RGB(255, 160, 100)
+		targetText = fmt.Sprintf("[%d] %s [WAITING RESPAWN] | Cam:%s",
+			selectedTargetID, selectedTargetName, camModeTag)
 	} else {
 		targetText = fmt.Sprintf("Target: None | Cam:%s", camModeTag)
 	}
@@ -207,8 +261,8 @@ func RenderHUD(
 		} else {
 			aimColor = RGB(195, 210, 225)
 		}
-		if analyzer.SnapCount > 0 {
-			snapStatsStr = fmt.Sprintf(" | Snaps:%d (%.1f°)", analyzer.SnapCount, analyzer.MaxSnapAngle)
+		if analyzer.SnapCount > 0 || analyzer.LockCount > 0 {
+			snapStatsStr = fmt.Sprintf(" | Snaps:%d Locks:%d", analyzer.SnapCount, analyzer.LockCount)
 		}
 		if analyzer.IsLocking && (analyzer.CurrentLockDuration >= 0.1 || minAngle <= 1.5) {
 			lockStr = fmt.Sprintf(" [LOCK %.1fs]", analyzer.CurrentLockDuration)
@@ -221,9 +275,20 @@ func RenderHUD(
 		lModeName = laserNames[laserMode]
 	}
 
-	statusRow := fmt.Sprintf("Laser: %s (%.0fm) | [F1] Справка | [Tab][End]", lModeName, laserLength)
+	radarNames := []string{"All", "View", "Off"}
+	rModeName := "Off"
+	if radarMode >= 0 && radarMode < len(radarNames) {
+		rModeName = radarNames[radarMode]
+	}
+
+	povTag := "OFF"
+	if povEnabled {
+		povTag = fmt.Sprintf("ON(+%.2fm)", povOffset)
+	}
+
+	statusRow := fmt.Sprintf("POV: %s | Laser: %s (%.0fm) | Radar: %s | [F1] Справка", povTag, lModeName, laserLength, rModeName)
 	if borderlessActive {
-		statusRow = fmt.Sprintf("Laser: %s (%.0fm) | Borderless | [F1] Справка | [Tab][End]", lModeName, laserLength)
+		statusRow = fmt.Sprintf("POV: %s | Laser: %s (%.0fm) | Radar: %s | Borderless | [F1]", povTag, lModeName, laserLength, rModeName)
 	}
 	if borderlessMsg != "" && time.Now().Before(borderlessMsgUntil) {
 		statusRow += " [" + borderlessMsg + "]"
@@ -280,4 +345,179 @@ func RenderHUD(
 	}
 
 	DrawTextShadow(hdc, statusRow, hudX+padX, yCur, RGB(165, 185, 205))
+}
+
+// RenderRadar draws a compact 2D minimap in the top-right corner of the overlay.
+// radarMode: 0 = Full Map, 1 = Target View, 2 = Off.
+func RenderRadar(
+	hdc uintptr, gdi *GDICache, uiScale float32,
+	curW, curH int32,
+	cam *math3d.CameraData,
+	alivePlayers []game.PlayerInfo,
+	targetPlayer *game.PlayerInfo,
+	radarMode int,
+) {
+	if radarMode >= 2 {
+		return
+	}
+
+	radarSize := math3d.ScaleI32(190, uiScale)
+	margin := math3d.ScaleI32(10, uiScale)
+	if curW < radarSize+margin*2 || curH < radarSize+margin*2 {
+		return
+	}
+
+	rx0 := curW - radarSize - margin
+	ry0 := margin
+	rx1 := rx0 + radarSize
+	ry1 := ry0 + radarSize
+	rcx := rx0 + radarSize/2
+	rcy := ry0 + radarSize/2
+
+	// Background & border
+	rcRadar := RECT{rx0, ry0, rx1, ry1}
+	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&rcRadar)), gdi.HudBrush)
+
+	// Crosshairs
+	procSelectObject.Call(hdc, gdi.PenRadarGrid)
+	procMoveToEx.Call(hdc, uintptr(rx0+1), uintptr(rcy), 0)
+	procLineTo.Call(hdc, uintptr(rx1-1), uintptr(rcy))
+	procMoveToEx.Call(hdc, uintptr(rcx), uintptr(ry0+1), 0)
+	procLineTo.Call(hdc, uintptr(rcx), uintptr(ry1-1))
+
+	// Subtle ~90 deg forward FOV guide lines from center
+	coneLen := float64(radarSize) * 0.42
+	coneDx := int32(math.Round(coneLen * 0.70710678))
+	coneDy := int32(math.Round(coneLen * 0.70710678))
+	procSelectObject.Call(hdc, gdi.PenRadarFov)
+	procMoveToEx.Call(hdc, uintptr(rcx), uintptr(rcy), 0)
+	procLineTo.Call(hdc, uintptr(rcx-coneDx), uintptr(rcy-coneDy))
+	procMoveToEx.Call(hdc, uintptr(rcx), uintptr(rcy), 0)
+	procLineTo.Call(hdc, uintptr(rcx+coneDx), uintptr(rcy-coneDy))
+
+	// Outer border
+	procSelectObject.Call(hdc, gdi.HudBorderPen)
+	procSelectObject.Call(hdc, gdi.NullBrush)
+	procRectangle.Call(hdc, uintptr(rx0), uintptr(ry0), uintptr(rx1), uintptr(ry1))
+
+	// Determine radar center and forward vector in XZ plane
+	var centerPos math3d.Vector3
+	hasCenter := false
+	if targetPlayer != nil && targetPlayer.IsAlive && (targetPlayer.HasWorldPos || targetPlayer.HasPose) {
+		if targetPlayer.HasWorldPos {
+			centerPos = targetPlayer.WorldPos
+		} else {
+			centerPos = targetPlayer.EyePos
+		}
+		hasCenter = true
+	} else if math3d.IsValidVec3(cam.Pos) && (cam.Pos.X != 0 || cam.Pos.Y != 0 || cam.Pos.Z != 0) {
+		centerPos = cam.Pos
+		hasCenter = true
+	}
+
+	var fwdX, fwdZ float32
+	if targetPlayer != nil && targetPlayer.IsAlive && targetPlayer.HasPose {
+		fwdX = targetPlayer.LookDir.X
+		fwdZ = targetPlayer.LookDir.Z
+	} else {
+		fwdX = cam.ViewMatrix[0][2]
+		fwdZ = cam.ViewMatrix[2][2]
+	}
+	fwdLen := float32(math.Hypot(float64(fwdX), float64(fwdZ)))
+	if fwdLen < 1e-4 {
+		fwdX, fwdZ = 0, 1
+	} else {
+		fwdX /= fwdLen
+		fwdZ /= fwdLen
+	}
+	// Left-handed DirectX XZ right vector: Up(0,1,0) x Forward(fx,0,fz) = (fz, 0, -fx)
+	rightX := fwdZ
+	rightZ := -fwdX
+
+	dotR := math3d.ScaleI32(3, uiScale)
+	if dotR < 2 {
+		dotR = 2
+	}
+
+	if hasCenter {
+		const radarRange = float32(160.0)
+		const viewRange = 100.0
+		cosHalfCone := math.Cos(55.0 * math.Pi / 180.0) // 110 deg forward vision cone
+
+		innerPad := dotR + 2
+		usableHalf := float32(radarSize/2 - innerPad)
+		minX, maxX := rx0+innerPad, rx1-innerPad
+		minY, maxY := ry0+innerPad, ry1-innerPad
+
+		for i := range alivePlayers {
+			p := &alivePlayers[i]
+			if !p.HasWorldPos && !p.HasPose {
+				continue
+			}
+			if targetPlayer != nil && p.ID == targetPlayer.ID {
+				continue
+			}
+
+			pPos := p.WorldPos
+			if !p.HasWorldPos {
+				pPos = p.EyePos
+			}
+
+			dx := pPos.X - centerPos.X
+			dz := pPos.Z - centerPos.Z
+			localRight := dx*rightX + dz*rightZ
+			localFwd := dx*fwdX + dz*fwdZ
+
+			isAlly := p.Team == 1
+			if targetPlayer != nil {
+				isAlly = p.Team == targetPlayer.Team
+			}
+
+			if radarMode == 1 && !isAlly {
+				dist2D := math.Hypot(float64(dx), float64(dz))
+				inRange := dist2D <= viewRange
+				inCone := dist2D > 0.01 && (float64(localFwd)/dist2D) >= cosHalfCone
+				if !inRange && !inCone {
+					continue
+				}
+			}
+
+			px := rcx + int32(math.Round(float64(localRight/radarRange*usableHalf)))
+			py := rcy - int32(math.Round(float64(localFwd/radarRange*usableHalf)))
+			if px < minX {
+				px = minX
+			} else if px > maxX {
+				px = maxX
+			}
+			if py < minY {
+				py = minY
+			} else if py > maxY {
+				py = maxY
+			}
+
+			if isAlly {
+				procSelectObject.Call(hdc, gdi.PenRadarAlly)
+				procSelectObject.Call(hdc, gdi.BrushRadarAlly)
+			} else {
+				procSelectObject.Call(hdc, gdi.PenRadarEnemy)
+				procSelectObject.Call(hdc, gdi.BrushRadarEnemy)
+			}
+			procEllipse.Call(hdc, uintptr(px-dotR), uintptr(py-dotR), uintptr(px+dotR+1), uintptr(py+dotR+1))
+		}
+	}
+
+	// Center watched Target yellow dot
+	centerR := dotR + 1
+	procSelectObject.Call(hdc, gdi.PenRadarTarget)
+	procSelectObject.Call(hdc, gdi.BrushRadarTarget)
+	procEllipse.Call(hdc, uintptr(rcx-centerR), uintptr(rcy-centerR), uintptr(rcx+centerR+1), uintptr(rcy+centerR+1))
+
+	// Subtle mode label in top-left of radar
+	modeTag := "ALL"
+	if radarMode == 1 {
+		modeTag = "VIEW"
+	}
+	procSelectObject.Call(hdc, gdi.HFontSmall)
+	tagPad := math3d.ScaleI32(5, uiScale)
+	DrawTextShadow(hdc, modeTag, rx0+tagPad, ry0+tagPad-1, RGB(150, 170, 190))
 }

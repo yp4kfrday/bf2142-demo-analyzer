@@ -92,6 +92,48 @@ func Vec3Cross(a, b Vector3) Vector3 {
 	}
 }
 
+// BuildCameraMatrices constructs a left-handed DirectX row-major WorldMatrix
+// ([Right, Up, Forward, Pos]) and its orthonormal inverse ViewMatrix from a
+// world-space eye position and look direction.
+func BuildCameraMatrices(pos, lookDir Vector3) (worldMat, viewMat [4][4]float32, ok bool) {
+	if !IsValidVec3(pos) || !IsValidVec3(lookDir) {
+		return worldMat, viewMat, false
+	}
+	fwd := Vec3Normalize(lookDir)
+	if fwd.X == 0 && fwd.Y == 0 && fwd.Z == 0 {
+		return worldMat, viewMat, false
+	}
+
+	upRef := Vector3{X: 0, Y: 1, Z: 0}
+	if math.Abs(float64(fwd.Y)) > 0.99 {
+		upRef = Vector3{X: 0, Y: 0, Z: 1}
+	}
+	right := Vec3Normalize(Vec3Cross(upRef, fwd))
+	if right.X == 0 && right.Y == 0 && right.Z == 0 {
+		return worldMat, viewMat, false
+	}
+	up := Vec3Normalize(Vec3Cross(fwd, right))
+
+	worldMat = [4][4]float32{
+		{right.X, right.Y, right.Z, 0},
+		{up.X, up.Y, up.Z, 0},
+		{fwd.X, fwd.Y, fwd.Z, 0},
+		{pos.X, pos.Y, pos.Z, 1},
+	}
+
+	tx := -(pos.X*right.X + pos.Y*right.Y + pos.Z*right.Z)
+	ty := -(pos.X*up.X + pos.Y*up.Y + pos.Z*up.Z)
+	tz := -(pos.X*fwd.X + pos.Y*fwd.Y + pos.Z*fwd.Z)
+
+	viewMat = [4][4]float32{
+		{right.X, up.X, fwd.X, 0},
+		{right.Y, up.Y, fwd.Y, 0},
+		{right.Z, up.Z, fwd.Z, 0},
+		{tx, ty, tz, 1},
+	}
+	return worldMat, viewMat, true
+}
+
 func AngleBetween(v1, v2 Vector3) float32 {
 	len1 := float64(v1.X*v1.X + v1.Y*v1.Y + v1.Z*v1.Z)
 	len2 := float64(v2.X*v2.X + v2.Y*v2.Y + v2.Z*v2.Z)

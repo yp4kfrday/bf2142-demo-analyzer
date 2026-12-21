@@ -283,14 +283,23 @@ type GDICache struct {
 	PenTargetLaser uintptr
 	PenAimEnemy    uintptr
 	PenAimCone     uintptr
-	PenTeam1       uintptr
-	PenTeam2       uintptr
-	PenDead        uintptr
-	BrushTargetDot uintptr
-	BrushAimEnemy  uintptr
-	BrushTeam1Dot  uintptr
-	BrushTeam2Dot  uintptr
-	NullBrush      uintptr
+	PenTeam1         uintptr
+	PenTeam2         uintptr
+	PenDead          uintptr
+	PenRadarGrid     uintptr
+	PenRadarFov      uintptr
+	PenRadarTarget   uintptr
+	PenRadarAlly     uintptr
+	PenRadarEnemy    uintptr
+	PenCrosshair     uintptr
+	BrushTargetDot   uintptr
+	BrushAimEnemy    uintptr
+	BrushTeam1Dot    uintptr
+	BrushTeam2Dot    uintptr
+	BrushRadarTarget uintptr
+	BrushRadarAlly   uintptr
+	BrushRadarEnemy  uintptr
+	NullBrush        uintptr
 
 	HFont      uintptr
 	HFontBold  uintptr
@@ -321,11 +330,20 @@ func InitGDICache() *GDICache {
 	c.PenTeam1, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(50, 180, 255)))
 	c.PenTeam2, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(255, 100, 60)))
 	c.PenDead, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(115, 120, 130)))
+	c.PenRadarGrid, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(38, 48, 62)))
+	c.PenRadarFov, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(125, 112, 42)))
+	c.PenRadarTarget, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(255, 220, 50)))
+	c.PenRadarAlly, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(70, 165, 255)))
+	c.PenRadarEnemy, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(255, 75, 75)))
+	c.PenCrosshair, _, _ = procCreatePen.Call(PS_SOLID, 1, uintptr(RGB(0, 255, 180)))
 
 	c.BrushTargetDot, _, _ = procCreateSolidBrush.Call(uintptr(RGB(255, 235, 0)))
 	c.BrushAimEnemy, _, _ = procCreateSolidBrush.Call(uintptr(RGB(220, 80, 255)))
 	c.BrushTeam1Dot, _, _ = procCreateSolidBrush.Call(uintptr(RGB(50, 180, 255)))
 	c.BrushTeam2Dot, _, _ = procCreateSolidBrush.Call(uintptr(RGB(255, 100, 60)))
+	c.BrushRadarTarget, _, _ = procCreateSolidBrush.Call(uintptr(RGB(255, 220, 50)))
+	c.BrushRadarAlly, _, _ = procCreateSolidBrush.Call(uintptr(RGB(70, 165, 255)))
+	c.BrushRadarEnemy, _, _ = procCreateSolidBrush.Call(uintptr(RGB(255, 75, 75)))
 
 	c.NullBrush, _, _ = procGetStockObject.Call(NULL_BRUSH)
 	c.UpdateScale(1.0)
@@ -365,7 +383,9 @@ func (c *GDICache) Cleanup() {
 		c.BlackBrush, c.HudBrush, c.BoardBgBrush, c.RowHoverBrush, c.RowTargetBrush, c.RowCursorBrush,
 		c.HudBorderPen, c.PenGreenBorder, c.PenShadow, c.PenTargetBox, c.PenTargetLaser,
 		c.PenAimEnemy, c.PenAimCone, c.PenTeam1, c.PenTeam2, c.PenDead,
+		c.PenRadarGrid, c.PenRadarFov, c.PenRadarTarget, c.PenRadarAlly, c.PenRadarEnemy, c.PenCrosshair,
 		c.BrushTargetDot, c.BrushAimEnemy, c.BrushTeam1Dot, c.BrushTeam2Dot,
+		c.BrushRadarTarget, c.BrushRadarAlly, c.BrushRadarEnemy,
 		c.HFont, c.HFontBold, c.HFontSmall,
 	} {
 		if h != 0 {

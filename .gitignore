@@ -2,18 +2,30 @@
 *.exe
 *.exe~
 *.dll
+*_old.dll
 *.pdb
+*.lib
+*.exp
+*.a
 *.obj
 *.o
 
-# Runtime logs & crash/debug dumps
+# Runtime logs, dumps & local personal configs
 aim_log.txt
 crash.log
+dump.txt
+bot.ini
 *.log
 *.dmp
 *.tmp
 dump_*.txt
 scan_*.txt
+
+# CMake build outputs, vendored deps & shared admin package
+build/
+cpp/build/
+cpp/third_party/
+demoanalshared/
 
 # Proprietary game & legacy third-party binaries (DO NOT COMMIT)
 BF2142.exe

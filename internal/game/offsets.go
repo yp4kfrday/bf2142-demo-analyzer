@@ -15,7 +15,9 @@ const (
 	OffDemoRecStoppedFlag  uint32 = 0xD5  // uint8 == 0 when playing/running
 	OffDemoRecReplayCam    uint32 = 0xF0  // DemoRecorder + 0xF0 = ReplayCamera*
 	OffReplayCamFollowedID uint32 = 0x08  // int32 CPlayer+0xB8 ID (-1 = none)
+	OffReplayCamFreeCamPtr uint32 = 0x0C  // ObjPtr<MultiPlayerFreeCamera>* -> +0x04 = FreeCamera*
 	OffReplayCamMode       uint32 = 0x10  // int32: 0 = FreeCam, 1 = FollowPlayer
+	OffReplayCamMatrix     uint32 = 0x18  // 4x4 float32 stored FreeCam transform matrix
 
 	// CRenderer
 	OffRendererActiveCam uint32 = 0xF8
@@ -69,7 +71,7 @@ const (
 	OffObjPtrTarget   uint32 = 0x04 // ObjPtr wrapper -> CObject*
 	OffObjectFlags    uint32 = 0x14 // bit 0x20 == destroyed/dead
 	OffObjectFlagDead byte   = 0x20
-	OffObjectWorldMat uint32 = 0x88 // 4x4 world matrix on CObject
+	OffObjectWorldMat uint32 = 0x98 // 4x4 world matrix on CObject (Row0..2=+0x98..+0xB8, Row3 Pos=+0xC8)
 	// OffObjectPos: translation row inside CObject world matrix (+0xC8 = translation XYZ)
 	OffObjectPos uint32 = 0xC8
 
@@ -82,10 +84,6 @@ const (
 	OffViewMatLookDir uint32 = 0xE8
 	OffViewMatEyePos  uint32 = 0xF8
 
-	// TimeManager (Demo playback speed modifier)
-	OffTimeManagerStatic uint32 = 0x763970 // BF2142.exe -> 0x00B63970 (TimeManager*)
-	OffTimeMgrSpeed      uint32 = 0x1C     // float32 playback speed multiplier (default 1.0)
-
 	MinUserAddr uint32 = 0x10000
 	MaxUserAddr uint32 = 0x7FFE0000
 )
@@ -94,6 +92,7 @@ type DemoState struct {
 	GamePtr          uint32
 	DemoRecorderPtr  uint32
 	ReplayCamPtr     uint32
+	FreeCamPtr       uint32
 	DemoActive       bool
 	CameraMode       int32
 	FollowedPlayerID int32

@@ -25,23 +25,39 @@ type AimAnalyzer struct {
 	PrevTargetLook math3d.Vector3
 	PrevTargetPos  math3d.Vector3
 	PrevEnemyPos   math3d.Vector3
+	PrevEnemyID    int32
+	LastTickTime   time.Time
 	HasPrevSample  bool
+
+	// Target lifecycle state
+	CurrentTargetID   int32
+	CurrentTargetName string
+	WaitingRespawn    bool
 
 	// Snap Detection Stats
 	SnapCount       int
+	LockCount       int
 	MaxSnapAngle    float32
 	LastSnapText    string
 	LastSnapTime    time.Time
 	LastSnapEnemyID int32
 
-	// Lock Detection State (with jitter grace)
+	// Lock Detection State (active-tick based, with jitter grace)
 	IsLocking           bool
 	LockStartTime       time.Time
 	LockEnemyID         int32
 	LockEnemyName       string
 	LockEnemyDist       float32
 	LockStartPos        math3d.Vector3
+	LockPrevEnemyPos    math3d.Vector3
+	LockStartTargetPos  math3d.Vector3
+	LockPrevTargetLook  math3d.Vector3
 	LockMaxMoved        float32
+	LockEnemyPath       float32
+	LockTargetMoved     float32
+	LockTargetAimMoved  float32
+	LockActiveDuration  float32
+	LockActiveTicks     int
 	LockAngles          []float32
 	LockMissFrames      int
 	CurrentLockDuration float32
@@ -51,18 +67,45 @@ type AimAnalyzer struct {
 
 func NewAimAnalyzer(logFile *os.File) *AimAnalyzer {
 	return &AimAnalyzer{
-		Ticks:   make([]AimTick, 0, 32),
-		LogFile: logFile,
+		Ticks:           make([]AimTick, 0, 32),
+		CurrentTargetID: -1,
+		PrevEnemyID:     -1,
+		LastSnapEnemyID: -1,
+		LogFile:         logFile,
 	}
 }
 
-func ClosestAimPoint(target *game.PlayerInfo, enemy *game.PlayerInfo) (math3d.Vector3, float32) {
-	headPos := enemy.HeadPos
-	if enemy.HasPose {
-		headPos = enemy.EyePos
-	} else if !enemy.HasWorldPos {
-		headPos = enemy.EyePos
+func (a *AimAnalyzer) writeLog(line string) {
+	fmt.Print(line)
+	if a.LogFile != nil {
+		_, _ = a.LogFile.WriteString(line)
 	}
+}
+
+// EnemyTrackPos returns the most reliable real-time 3D position for an enemy.
+// In BattleRecorder demos, CSoldier+0xC8 (WorldPos) updates in real time for all players,
+// whereas CViewMatrix+0xF8 (EyePos) can remain stale on non-followed players.
+func EnemyTrackPos(enemy *game.PlayerInfo) math3d.Vector3 {
+	if enemy.HasWorldPos {
+		return enemy.WorldPos
+	}
+	return enemy.EyePos
+}
+
+// EnemyHeadPos returns the best head aim point, preferring live CSoldier-anchored HeadPos
+// unless CViewMatrix EyePos is verified to be in sync with CSoldier.
+func EnemyHeadPos(enemy *game.PlayerInfo) math3d.Vector3 {
+	if enemy.HasWorldPos {
+		if enemy.HasPose && math3d.Vec3Dist(enemy.EyePos, enemy.HeadPos) < 1.5 {
+			return enemy.EyePos
+		}
+		return enemy.HeadPos
+	}
+	return enemy.EyePos
+}
+
+func ClosestAimPoint(target *game.PlayerInfo, enemy *game.PlayerInfo) (math3d.Vector3, float32) {
+	headPos := EnemyHeadPos(enemy)
 	toHead := math3d.Vector3{
 		X: headPos.X - target.EyePos.X,
 		Y: headPos.Y - target.EyePos.Y,
@@ -101,7 +144,7 @@ func FindClosestEnemy(targetPlayer *game.PlayerInfo, alivePlayers []game.PlayerI
 	}
 	for i := range alivePlayers {
 		p := &alivePlayers[i]
-		if p.ID == targetPlayer.ID {
+		if !p.IsAlive || p.ID == targetPlayer.ID {
 			continue
 		}
 		if targetPlayer.Team != 0 && p.Team == targetPlayer.Team {
@@ -116,68 +159,139 @@ func FindClosestEnemy(targetPlayer *game.PlayerInfo, alivePlayers []game.PlayerI
 			minAngle = ang
 			closestEnemy = p
 			closestAimPt = aimPt
-			enemyOrigin := p.EyePos
-			if p.HasWorldPos {
-				enemyOrigin = p.WorldPos
-			}
+			enemyOrigin := EnemyTrackPos(p)
 			closestDist = math3d.Vec3Dist(enemyOrigin, targetPlayer.EyePos)
 		}
 	}
 	return closestEnemy, closestAimPt, minAngle, closestDist
 }
 
-func (a *AimAnalyzer) PauseOnDeath(targetName string) {
+// PauseOnDeath transitions the analyzer into a clean respawn-waiting state
+// WITHOUT wiping accumulated SnapCount / LockCount / MaxSnapAngle stats.
+func (a *AimAnalyzer) PauseOnDeath(targetID int32, targetName string) {
 	a.FinalizeLock(time.Now(), targetName)
+	a.Ticks = a.Ticks[:0]
 	a.HasPrevSample = false
+	a.PrevEnemyID = -1
+
+	if !a.WaitingRespawn && targetID >= 0 {
+		a.WaitingRespawn = true
+		msg := fmt.Sprintf("[%s] [WAITING RESPAWN] [%d] %s\n",
+			time.Now().Format("15:04:05"), targetID, targetName)
+		a.writeLog(msg)
+	}
 }
 
-func (a *AimAnalyzer) Reset(targetName string) {
-	a.FinalizeLock(time.Now(), targetName)
+// Reset clears accumulated stats and writes a clear separator into aim_log.txt.
+func (a *AimAnalyzer) Reset(targetID int32, targetName, reason string) {
+	prevName := a.CurrentTargetName
+	if prevName == "" {
+		prevName = targetName
+	}
+	a.FinalizeLock(time.Now(), prevName)
 
 	a.Ticks = a.Ticks[:0]
 	a.HasPrevSample = false
 	a.PrevTargetLook = math3d.Vector3{}
 	a.PrevTargetPos = math3d.Vector3{}
 	a.PrevEnemyPos = math3d.Vector3{}
+	a.PrevEnemyID = -1
+	a.LastTickTime = time.Time{}
+
+	a.CurrentTargetID = targetID
+	a.CurrentTargetName = targetName
+	a.WaitingRespawn = false
+
 	a.SnapCount = 0
+	a.LockCount = 0
 	a.MaxSnapAngle = 0
 	a.LastSnapText = ""
 	a.LastSnapTime = time.Time{}
 	a.LastSnapEnemyID = -1
+
+	a.clearLockState()
+
+	if reason == "" {
+		reason = "RESET"
+	}
+	resetMsg := fmt.Sprintf("[%s] --- %s: [%d] %s ---\n",
+		time.Now().Format("15:04:05"), reason, targetID, targetName)
+	a.writeLog(resetMsg)
+}
+
+func (a *AimAnalyzer) clearLockState() {
 	a.IsLocking = false
 	a.LockAngles = nil
 	a.LockMissFrames = 0
+	a.LockActiveDuration = 0
+	a.LockActiveTicks = 0
+	a.LockMaxMoved = 0
+	a.LockEnemyPath = 0
+	a.LockTargetMoved = 0
+	a.LockTargetAimMoved = 0
 	a.CurrentLockDuration = 0
-
-	resetMsg := fmt.Sprintf("[%s] --- AIM ANALYZER RESET FOR: %s ---\n", time.Now().Format("15:04:05"), targetName)
-	fmt.Print(resetMsg)
-	if a.LogFile != nil {
-		a.LogFile.WriteString(resetMsg)
-	}
 }
 
 func (a *AimAnalyzer) ProcessFrame(targetPlayer *game.PlayerInfo, closestEnemy *game.PlayerInfo, minAngle, closestDist float32) {
 	if targetPlayer == nil || !targetPlayer.IsAlive || !targetPlayer.HasPose {
 		if targetPlayer != nil {
-			a.PauseOnDeath(targetPlayer.Name)
-		} else {
-			a.PauseOnDeath("None")
+			a.PauseOnDeath(targetPlayer.ID, targetPlayer.Name)
+		} else if a.CurrentTargetID >= 0 {
+			a.PauseOnDeath(a.CurrentTargetID, a.CurrentTargetName)
 		}
 		return
 	}
 
 	now := time.Now()
-	isNewTick := !a.HasPrevSample ||
-		math3d.AngleBetween(a.PrevTargetLook, targetPlayer.LookDir) > 0.005 ||
-		math3d.Vec3Dist(a.PrevTargetPos, targetPlayer.EyePos) > 0.005 ||
-		(closestEnemy != nil && math3d.Vec3Dist(a.PrevEnemyPos, closestEnemy.EyePos) > 0.005)
+	if a.WaitingRespawn {
+		a.WaitingRespawn = false
+		msg := fmt.Sprintf("[%s] [RESPAWNED] [%d] %s\n",
+			now.Format("15:04:05"), targetPlayer.ID, targetPlayer.Name)
+		a.writeLog(msg)
+	}
+	a.CurrentTargetID = targetPlayer.ID
+	a.CurrentTargetName = targetPlayer.Name
 
-	if isNewTick && closestEnemy != nil {
+	var enemyPos math3d.Vector3
+	enemyChanged := false
+	if closestEnemy != nil {
+		enemyPos = EnemyTrackPos(closestEnemy)
+		enemyChanged = (closestEnemy.ID != a.PrevEnemyID) ||
+			math3d.Vec3Dist(a.PrevEnemyPos, enemyPos) > 0.005
+	}
+
+	lookDelta := float32(0)
+	if a.HasPrevSample {
+		lookDelta = math3d.AngleBetween(a.PrevTargetLook, targetPlayer.LookDir)
+	}
+	posDelta := float32(0)
+	if a.HasPrevSample {
+		posDelta = math3d.Vec3Dist(a.PrevTargetPos, targetPlayer.EyePos)
+	}
+
+	isNewTick := !a.HasPrevSample || lookDelta > 0.005 || posDelta > 0.005 || enemyChanged
+
+	var tickDt float32
+	if isNewTick {
+		if !a.LastTickTime.IsZero() {
+			tickDt = float32(now.Sub(a.LastTickTime).Seconds())
+			if tickDt > 0.15 {
+				tickDt = 0.15
+			}
+		}
+		a.LastTickTime = now
 		a.PrevTargetLook = targetPlayer.LookDir
 		a.PrevTargetPos = targetPlayer.EyePos
-		a.PrevEnemyPos = closestEnemy.EyePos
 		a.HasPrevSample = true
+		if closestEnemy != nil {
+			a.PrevEnemyPos = enemyPos
+			a.PrevEnemyID = closestEnemy.ID
+		} else {
+			a.PrevEnemyID = -1
+		}
+	}
 
+	if isNewTick && closestEnemy != nil && closestDist >= 1.5 && closestDist <= 220.0 {
 		tick := AimTick{
 			Time:      now,
 			LookDir:   targetPlayer.LookDir,
@@ -185,16 +299,16 @@ func (a *AimAnalyzer) ProcessFrame(targetPlayer *game.PlayerInfo, closestEnemy *
 			EnemyName: closestEnemy.Name,
 			EnemyDist: closestDist,
 			Angle:     minAngle,
-			EnemyPos:  closestEnemy.EyePos,
+			EnemyPos:  enemyPos,
 		}
 		a.Ticks = append(a.Ticks, tick)
-		if len(a.Ticks) > 30 {
-			a.Ticks = a.Ticks[len(a.Ticks)-30:]
+		if len(a.Ticks) > 40 {
+			a.Ticks = a.Ticks[len(a.Ticks)-40:]
 		}
 		a.CheckSnap(now, targetPlayer.Name)
 	}
 
-	a.UpdateLock(now, targetPlayer.Name, closestEnemy, minAngle, closestDist)
+	a.UpdateLock(now, isNewTick, tickDt, targetPlayer, closestEnemy, minAngle, closestDist)
 }
 
 func (a *AimAnalyzer) CheckSnap(now time.Time, targetName string) {
@@ -203,14 +317,15 @@ func (a *AimAnalyzer) CheckSnap(now time.Time, targetName string) {
 		return
 	}
 	curTick := a.Ticks[n-1]
-	if curTick.Angle > 1.5 {
+	if curTick.Angle > 1.5 || curTick.EnemyDist < 2.0 || curTick.EnemyDist > 200.0 {
 		return
 	}
 
 	bestIdx := -1
 	maxDelta := float32(0)
+	bestSpeed := float32(0)
 
-	minLookback := n - 10
+	minLookback := n - 12
 	if minLookback < 0 {
 		minLookback = 0
 	}
@@ -220,15 +335,28 @@ func (a *AimAnalyzer) CheckSnap(now time.Time, targetName string) {
 		if prev.EnemyID != curTick.EnemyID {
 			continue
 		}
-		if curTick.Time.Sub(prev.Time) > 600*time.Millisecond {
+		dt := curTick.Time.Sub(prev.Time)
+		if dt <= 0 || dt > 550*time.Millisecond {
 			continue
 		}
-		if prev.Angle < 2.5 {
+		if prev.Angle < 3.0 {
 			continue
 		}
 		delta := prev.Angle - curTick.Angle
-		if delta >= 2.0 && delta > maxDelta {
+		if delta < 2.5 {
+			continue
+		}
+		dtSec := float32(dt.Seconds())
+		if dtSec < 0.01 {
+			dtSec = 0.01
+		}
+		angVel := delta / dtSec
+		if angVel < 15.0 {
+			continue
+		}
+		if delta > maxDelta {
 			maxDelta = delta
+			bestSpeed = angVel
 			bestIdx = i
 		}
 	}
@@ -250,22 +378,40 @@ func (a *AimAnalyzer) CheckSnap(now time.Time, targetName string) {
 		a.LastSnapEnemyID = curTick.EnemyID
 
 		dist := int(math.Round(float64(curTick.EnemyDist)))
-		logLine := fmt.Sprintf("[%s] [SNAP] %s -> %s: %.2f° -> %.2f° (delta +%.2f° in %d ticks, dist %dm)\n",
-			now.Format("15:04:05"), targetName, curTick.EnemyName, prevTick.Angle, curTick.Angle, maxDelta, ticksCount, dist)
-
-		fmt.Print(logLine)
-		if a.LogFile != nil {
-			a.LogFile.WriteString(logLine)
-		}
+		logLine := fmt.Sprintf("[%s] [SNAP] %s -> %s: %.2f° -> %.2f° (delta +%.2f° in %d ticks, %.0f°/s, dist %dm)\n",
+			now.Format("15:04:05"), targetName, curTick.EnemyName, prevTick.Angle, curTick.Angle, maxDelta, ticksCount, bestSpeed, dist)
+		a.writeLog(logLine)
 	}
 }
 
-func (a *AimAnalyzer) UpdateLock(now time.Time, targetName string, enemy *game.PlayerInfo, angle float32, dist float32) {
-	if enemy == nil || angle > 1.8 {
+func (a *AimAnalyzer) startLock(now time.Time, target *game.PlayerInfo, enemy *game.PlayerInfo, angle, dist float32) {
+	ePos := EnemyTrackPos(enemy)
+	a.IsLocking = true
+	a.LockStartTime = now
+	a.LockEnemyID = enemy.ID
+	a.LockEnemyName = enemy.Name
+	a.LockEnemyDist = dist
+	a.LockStartPos = ePos
+	a.LockPrevEnemyPos = ePos
+	a.LockStartTargetPos = target.EyePos
+	a.LockPrevTargetLook = target.LookDir
+	a.LockMaxMoved = 0
+	a.LockEnemyPath = 0
+	a.LockTargetMoved = 0
+	a.LockTargetAimMoved = 0
+	a.LockActiveDuration = 0
+	a.LockActiveTicks = 1
+	a.LockAngles = []float32{angle}
+	a.LockMissFrames = 0
+	a.CurrentLockDuration = 0
+}
+
+func (a *AimAnalyzer) UpdateLock(now time.Time, isNewTick bool, tickDt float32, target *game.PlayerInfo, enemy *game.PlayerInfo, angle float32, dist float32) {
+	if enemy == nil || !enemy.IsAlive || angle > 1.8 || dist < 1.5 || dist > 250.0 {
 		if a.IsLocking {
 			a.LockMissFrames++
-			if a.LockMissFrames > 2 || enemy == nil {
-				a.FinalizeLock(now, targetName)
+			if a.LockMissFrames > 3 || enemy == nil || !enemy.IsAlive {
+				a.FinalizeLock(now, target.Name)
 			}
 		}
 		return
@@ -273,65 +419,82 @@ func (a *AimAnalyzer) UpdateLock(now time.Time, targetName string, enemy *game.P
 
 	a.LockMissFrames = 0
 	if !a.IsLocking {
-		a.IsLocking = true
-		a.LockStartTime = now
-		a.LockEnemyID = enemy.ID
-		a.LockEnemyName = enemy.Name
-		a.LockEnemyDist = dist
-		a.LockStartPos = enemy.EyePos
-		a.LockMaxMoved = 0
-		a.LockAngles = []float32{angle}
-		a.CurrentLockDuration = 0
+		if isNewTick {
+			a.startLock(now, target, enemy, angle, dist)
+		}
 		return
 	}
 
 	if enemy.ID != a.LockEnemyID {
-		a.FinalizeLock(now, targetName)
-		a.IsLocking = true
-		a.LockStartTime = now
-		a.LockEnemyID = enemy.ID
-		a.LockEnemyName = enemy.Name
-		a.LockEnemyDist = dist
-		a.LockStartPos = enemy.EyePos
-		a.LockMaxMoved = 0
-		a.LockAngles = []float32{angle}
-		a.CurrentLockDuration = 0
+		a.FinalizeLock(now, target.Name)
+		if isNewTick {
+			a.startLock(now, target, enemy, angle, dist)
+		}
 		return
 	}
 
+	// Only advance lock stats on active game ticks (prevents paused-demo 49s locks).
+	if !isNewTick {
+		return
+	}
+
+	ePos := EnemyTrackPos(enemy)
 	a.LockEnemyDist = dist
+	a.LockActiveTicks++
+	a.LockActiveDuration += tickDt
+	a.CurrentLockDuration = a.LockActiveDuration
+
 	if angle <= 1.5 {
 		a.LockAngles = append(a.LockAngles, angle)
 	}
-	moved := math3d.Vec3Dist(a.LockStartPos, enemy.EyePos)
-	if moved > a.LockMaxMoved {
+
+	stepEnemy := math3d.Vec3Dist(a.LockPrevEnemyPos, ePos)
+	if stepEnemy > 0.01 && stepEnemy < 15.0 {
+		a.LockEnemyPath += stepEnemy
+	}
+	a.LockPrevEnemyPos = ePos
+
+	moved := math3d.Vec3Dist(a.LockStartPos, ePos)
+	if moved > a.LockMaxMoved && moved < 100.0 {
 		a.LockMaxMoved = moved
 	}
-	a.CurrentLockDuration = float32(now.Sub(a.LockStartTime).Seconds())
+
+	tMoved := math3d.Vec3Dist(a.LockStartTargetPos, target.EyePos)
+	if tMoved > a.LockTargetMoved && tMoved < 100.0 {
+		a.LockTargetMoved = tMoved
+	}
+
+	aimStep := math3d.AngleBetween(a.LockPrevTargetLook, target.LookDir)
+	if aimStep > 0.01 && aimStep < 30.0 {
+		a.LockTargetAimMoved += aimStep
+	}
+	a.LockPrevTargetLook = target.LookDir
 }
 
 func (a *AimAnalyzer) FinalizeLock(now time.Time, targetName string) {
 	if !a.IsLocking {
 		return
 	}
-	duration := float32(now.Sub(a.LockStartTime).Seconds())
-	if duration >= 0.35 && len(a.LockAngles) >= 4 {
+	duration := a.LockActiveDuration
+	if duration >= 0.40 && a.LockActiveTicks >= 5 && len(a.LockAngles) >= 4 && a.LockEnemyDist >= 1.5 && a.LockEnemyDist <= 250.0 {
 		var sum float32
 		for _, ang := range a.LockAngles {
 			sum += ang
 		}
 		avgAngle := sum / float32(len(a.LockAngles))
-		if a.LockMaxMoved >= 0.3 || (duration >= 0.5 && avgAngle <= 1.2) {
-			logLine := fmt.Sprintf("[%s] [LOCK] %s -> %s: avg %.2f° for %.2fs (enemy moved %.1fm, dist %.0fm)\n",
-				now.Format("15:04:05"), targetName, a.LockEnemyName, avgAngle, duration, a.LockMaxMoved, a.LockEnemyDist)
-			fmt.Print(logLine)
-			if a.LogFile != nil {
-				a.LogFile.WriteString(logLine)
-			}
+
+		// Filter out zero-movement / static-target locks that pollute logs:
+		// Require genuine tracking of a moving enemy (or strafing target actively rotating aim).
+		enemyMoving := a.LockMaxMoved >= 0.45 || a.LockEnemyPath >= 0.75
+		aimTracking := a.LockTargetAimMoved >= 0.8
+		targetStrafeLock := a.LockTargetMoved >= 1.0 && a.LockTargetAimMoved >= 1.0 && avgAngle <= 1.2
+
+		if (enemyMoving && aimTracking) || targetStrafeLock {
+			a.LockCount++
+			logLine := fmt.Sprintf("[%s] [LOCK] %s -> %s: avg %.2f° for %.2fs (enemy moved %.1fm, aim rot %.1f°, dist %.0fm)\n",
+				now.Format("15:04:05"), targetName, a.LockEnemyName, avgAngle, duration, a.LockMaxMoved, a.LockTargetAimMoved, a.LockEnemyDist)
+			a.writeLog(logLine)
 		}
 	}
-	a.IsLocking = false
-	a.LockAngles = nil
-	a.LockMissFrames = 0
-	a.CurrentLockDuration = 0
+	a.clearLockState()
 }
