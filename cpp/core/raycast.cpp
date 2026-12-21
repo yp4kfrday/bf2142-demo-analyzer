@@ -4,6 +4,7 @@
 #include "safe_mem.h"
 
 #include <windows.h>
+#include <cmath>
 #include <csetjmp>
 
 namespace raycast {
@@ -284,6 +285,53 @@ bool CastSegment(
 
     outHit.hit = (didHit != 0);
     return true;
+}
+
+VisResult CheckLineOfSight(
+    const EngineContext& ctx,
+    const math3d::Vec3& startPos,
+    const math3d::Vec3& endPos,
+    const RayFilter& filter) {
+    if (!ctx.objMgr || !ctx.fnRayCast || g_raycastFaultDisabled) {
+        return VisResult::Unknown;
+    }
+    if (!math3d::IsValidVec3(startPos) || !math3d::IsValidVec3(endPos)) {
+        return VisResult::Unknown;
+    }
+
+    const float dx = endPos.x - startPos.x;
+    const float dy = endPos.y - startPos.y;
+    const float dz = endPos.z - startPos.z;
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist)) {
+        return VisResult::Unknown;
+    }
+    if (dist < 0.35f) {
+        return VisResult::Visible;
+    }
+
+    // Stop slightly short of the exact endpoint so targets hugging a wall/floor don't false-occlude
+    const float castLen = dist - 0.15f;
+    const float scale = castLen / dist;
+    const math3d::Vec3 delta{dx * scale, dy * scale, dz * scale};
+
+    RayHit hit{};
+    if (!CastSegment(ctx, startPos, delta, filter, hit)) {
+        return VisResult::Unknown;
+    }
+    if (!hit.hit) {
+        return VisResult::Visible;
+    }
+    if (MatchesIgnored(filter, hit.hitObj)) {
+        return VisResult::Visible;
+    }
+    if (math3d::IsValidVec3(hit.pos)) {
+        const float hitDist = math3d::Vec3Dist(startPos, hit.pos);
+        if (std::isfinite(hitDist) && hitDist >= dist - 0.25f) {
+            return VisResult::Visible;
+        }
+    }
+    return VisResult::Occluded;
 }
 
 bool MatchesIgnored(const RayFilter& filter, uintptr_t obj) {

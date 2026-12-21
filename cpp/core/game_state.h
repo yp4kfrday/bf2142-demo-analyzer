@@ -161,6 +161,8 @@ struct PlayerInfo {
     math3d::Vec3 headPos{};
     math3d::Vec3 eyePos{};
     math3d::Vec3 lookDir{};
+    math3d::Vec3 bodyForward{};  // Live world-space forward vector from CSoldier/PCO WorldMatrix row 2
+    bool hasBodyForward = false;
     math3d::Vec3 rawEyePos{};
     math3d::Vec3 rawLookDir{};
     bool hasRawEye = false;

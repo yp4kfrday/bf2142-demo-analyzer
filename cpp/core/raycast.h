@@ -30,6 +30,12 @@ struct EngineContext {
     uint32_t testTerrain = 0;
 };
 
+enum class VisResult : uint8_t {
+    Unknown = 0,
+    Visible = 1,
+    Occluded = 2
+};
+
 // Installs/removes a priority-1 Vectored Exception Handler guarding native ObjectManager::intersect calls.
 void InstallVehGuard();
 void RemoveVehGuard();
@@ -47,6 +53,14 @@ bool CastSegment(
     const math3d::Vec3& rayDelta,
     const RayFilter& filter,
     RayHit& outHit);
+
+// Casts a Line-of-Sight ray from `startPos` to `endPos` (ignoring objects in `filter`).
+// Returns Visible if unobstructed, Occluded if blocked by solid geometry/terrain, or Unknown on error.
+VisResult CheckLineOfSight(
+    const EngineContext& ctx,
+    const math3d::Vec3& startPos,
+    const math3d::Vec3& endPos,
+    const RayFilter& filter);
 
 // Returns true if `obj` matches any non-zero ignore pointer in `filter`.
 bool MatchesIgnored(const RayFilter& filter, uintptr_t obj);

@@ -25,6 +25,15 @@ void FormatZoomLogTag(float zoomFactor, char* buf, size_t bufSize) {
     }
 }
 
+const char* FormatLosLogTag(raycast::VisResult vis) {
+    switch (vis) {
+        case raycast::VisResult::Visible:  return " [VISIBLE]";
+        case raycast::VisResult::Occluded: return " [BEHIND WALL]";
+        case raycast::VisResult::Unknown:
+        default:                           return "";
+    }
+}
+
 } // namespace
 
 AimAnalyzer::~AimAnalyzer() {
@@ -164,6 +173,34 @@ void AimAnalyzer::ClearLockState() {
     lockMinZoomFactor_ = 1.0f;
 }
 
+void AimAnalyzer::SetLosContext(uintptr_t bf2142Base, bool allowLos) {
+    losBf2142Base_ = bf2142Base;
+    losAllowed_ = allowLos;
+}
+
+raycast::VisResult AimAnalyzer::CheckTargetEnemyLos(
+    const math3d::Vec3& startEye,
+    const math3d::Vec3& endPt,
+    uintptr_t targetSoldier,
+    uintptr_t targetControlled,
+    uintptr_t enemySoldier,
+    uintptr_t enemyControlled) const {
+    if (!losAllowed_ || losBf2142Base_ == 0 || raycast::IsDisabledByFault()) {
+        return raycast::VisResult::Unknown;
+    }
+    raycast::EngineContext ctx{};
+    if (!raycast::ResolveContext(losBf2142Base_, ctx)) {
+        return raycast::VisResult::Unknown;
+    }
+    raycast::RayFilter filter{};
+    filter.mask = raycast::kCollisionMaskSolid;
+    filter.ignoreA0 = targetSoldier;
+    filter.ignoreA1 = targetControlled;
+    filter.ignoreB0 = enemySoldier;
+    filter.ignoreB1 = enemyControlled;
+    return raycast::CheckLineOfSight(ctx, startEye, endPt, filter);
+}
+
 void AimAnalyzer::PauseOnDeath(int32_t targetID, const std::string& targetName) {
     FinalizeLock(std::chrono::steady_clock::now(), targetName);
     ticks_.clear();
@@ -297,7 +334,7 @@ void AimAnalyzer::ProcessFrame(const game::PlayerInfo* targetPlayer, const game:
         if (ticks_.size() > 40) {
             ticks_.erase(ticks_.begin(), ticks_.begin() + (ticks_.size() - 40));
         }
-        CheckSnap(now, targetPlayer->name);
+        CheckSnap(now, *targetPlayer, closestEnemy);
     }
 
     UpdateLock(now, isNewTick, tickDt, *targetPlayer, closestEnemy, minAngle, closestDist);
@@ -357,7 +394,7 @@ void AimAnalyzer::ProcessFrame(const game::PlayerInfo* targetPlayer, const game:
     }
 }
 
-void AimAnalyzer::CheckSnap(std::chrono::steady_clock::time_point now, const std::string& targetName) {
+void AimAnalyzer::CheckSnap(std::chrono::steady_clock::time_point now, const game::PlayerInfo& target, const game::PlayerInfo* enemy) {
     const int n = static_cast<int>(ticks_.size());
     if (n < 2) {
         return;
@@ -420,14 +457,23 @@ void AimAnalyzer::CheckSnap(std::chrono::steady_clock::time_point now, const std
             telemetryEvents_.push_back({now, TelemetryEventType::Snap, maxDelta});
         }
 
+        raycast::VisResult vis = raycast::VisResult::Unknown;
+        if (enemy && target.hasPose) {
+            const math3d::Vec3 endPt = EnemyHeadPos(*enemy);
+            vis = CheckTargetEnemyLos(target.eyePos, endPt,
+                                      target.soldierPtr, target.controlledPtr,
+                                      enemy->soldierPtr, enemy->controlledPtr);
+        }
+
         char ts[16] = {};
         FormatWallClock(ts, sizeof(ts), false);
         char zoomTag[32] = {};
         FormatZoomLogTag(currentZoomFactor_, zoomTag, sizeof(zoomTag));
+        const char* losTag = FormatLosLogTag(vis);
         const int distInt = static_cast<int>(std::lround(curTick.enemyDist));
-        WriteLog("[%s] [SNAP] %s -> %s: %.2f deg -> %.2f deg (delta +%.2f deg in %d ticks, %.0f deg/s, dist %dm)%s\n",
-                 ts, targetName.c_str(), curTick.enemyName.c_str(),
-                 prevTick.angle, curTick.angle, maxDelta, ticksCount, bestSpeed, distInt, zoomTag);
+        WriteLog("[%s] [SNAP] %s -> %s: %.2f deg -> %.2f deg (delta +%.2f deg in %d ticks, %.0f deg/s, dist %dm)%s%s\n",
+                 ts, target.name.c_str(), curTick.enemyName.c_str(),
+                 prevTick.angle, curTick.angle, maxDelta, ticksCount, bestSpeed, distInt, zoomTag, losTag);
     }
 }
 
@@ -451,6 +497,12 @@ void AimAnalyzer::StartLock(std::chrono::steady_clock::time_point /*now*/, const
     lockMissFrames_ = 0;
     currentLockDuration_ = 0.0f;
     lockMinZoomFactor_ = target.zoomFactor;
+    lockLastTargetEye_ = target.eyePos;
+    lockLastEnemyPt_ = EnemyHeadPos(enemy);
+    lockTargetSoldierPtr_ = target.soldierPtr;
+    lockTargetControlledPtr_ = target.controlledPtr;
+    lockEnemySoldierPtr_ = enemy.soldierPtr;
+    lockEnemyControlledPtr_ = enemy.controlledPtr;
 }
 
 void AimAnalyzer::UpdateLock(std::chrono::steady_clock::time_point now, bool isNewTick, float tickDt, const game::PlayerInfo& target, const game::PlayerInfo* enemy, float angle, float dist) {
@@ -518,6 +570,12 @@ void AimAnalyzer::UpdateLock(std::chrono::steady_clock::time_point now, bool isN
         lockTargetAimMoved_ += aimStep;
     }
     lockPrevTargetLook_ = target.lookDir;
+    lockLastTargetEye_ = target.eyePos;
+    lockLastEnemyPt_ = EnemyHeadPos(*enemy);
+    lockTargetSoldierPtr_ = target.soldierPtr;
+    lockTargetControlledPtr_ = target.controlledPtr;
+    lockEnemySoldierPtr_ = enemy->soldierPtr;
+    lockEnemyControlledPtr_ = enemy->controlledPtr;
 }
 
 void AimAnalyzer::FinalizeLock(std::chrono::steady_clock::time_point /*now*/, const std::string& targetName) {
@@ -542,13 +600,18 @@ void AimAnalyzer::FinalizeLock(std::chrono::steady_clock::time_point /*now*/, co
             if (telemetryEnabled_) {
                 telemetryEvents_.push_back({std::chrono::steady_clock::now(), TelemetryEventType::Lock, avgAngle});
             }
+            const raycast::VisResult vis = CheckTargetEnemyLos(
+                lockLastTargetEye_, lockLastEnemyPt_,
+                lockTargetSoldierPtr_, lockTargetControlledPtr_,
+                lockEnemySoldierPtr_, lockEnemyControlledPtr_);
             char ts[16] = {};
             FormatWallClock(ts, sizeof(ts), false);
             char zoomTag[32] = {};
             FormatZoomLogTag(lockMinZoomFactor_, zoomTag, sizeof(zoomTag));
-            WriteLog("[%s] [LOCK] %s -> %s: avg %.2f deg for %.2fs (enemy moved %.1fm, aim rot %.1f deg, dist %.0fm)%s\n",
+            const char* losTag = FormatLosLogTag(vis);
+            WriteLog("[%s] [LOCK] %s -> %s: avg %.2f deg for %.2fs (enemy moved %.1fm, aim rot %.1f deg, dist %.0fm)%s%s\n",
                      ts, targetName.c_str(), lockEnemyName_.c_str(),
-                     avgAngle, duration, lockMaxMoved_, lockTargetAimMoved_, lockEnemyDist_, zoomTag);
+                     avgAngle, duration, lockMaxMoved_, lockTargetAimMoved_, lockEnemyDist_, zoomTag, losTag);
         }
     }
     ClearLockState();
@@ -574,7 +637,8 @@ void AimAnalyzer::RecordKill(
     int32_t victimID,
     float distance,
     float aimAngle,
-    bool inferredFromAim) {
+    bool inferredFromAim,
+    raycast::VisResult vis) {
     KillFeedEntry entry{};
     entry.time = now;
     entry.killerName = killerName;
@@ -596,17 +660,18 @@ void AimAnalyzer::RecordKill(
     FormatWallClock(ts, sizeof(ts), false);
     char zoomTag[32] = {};
     FormatZoomLogTag(currentZoomFactor_, zoomTag, sizeof(zoomTag));
+    const char* losTag = FormatLosLogTag(vis);
     const char* approx = inferredFromAim ? "~" : "";
     if (distance > 0.5f && aimAngle >= 0.0f && aimAngle < 90.0f) {
-        WriteLog("[%s] [KILL] %s -> %s (%s%.0fm, %s %.1f deg)%s\n",
+        WriteLog("[%s] [KILL] %s -> %s (%s%.0fm, %s %.1f deg)%s%s\n",
                  ts, killerName.c_str(), victimName.c_str(),
-                 approx, distance, inferredFromAim ? "aimed" : "ang", aimAngle, zoomTag);
+                 approx, distance, inferredFromAim ? "aimed" : "ang", aimAngle, zoomTag, losTag);
     } else if (distance > 0.5f) {
-        WriteLog("[%s] [KILL] %s -> %s (%s%.0fm)%s\n",
-                 ts, killerName.c_str(), victimName.c_str(), approx, distance, zoomTag);
+        WriteLog("[%s] [KILL] %s -> %s (%s%.0fm)%s%s\n",
+                 ts, killerName.c_str(), victimName.c_str(), approx, distance, zoomTag, losTag);
     } else {
-        WriteLog("[%s] [KILL] %s -> %s%s\n",
-                 ts, killerName.c_str(), victimName.c_str(), zoomTag);
+        WriteLog("[%s] [KILL] %s -> %s%s%s\n",
+                 ts, killerName.c_str(), victimName.c_str(), zoomTag, losTag);
     }
 }
 
@@ -692,12 +757,17 @@ void AimAnalyzer::TrackKills(
                                       ? ("ID " + std::to_string(closestEnemy->id))
                                       : closestEnemy->name;
         bool updated = false;
+        const math3d::Vec3 aimEnemyPos = EnemyHeadPos(*closestEnemy);
         for (auto& ra : recentAimed_) {
             if (ra.enemyID == closestEnemy->id) {
                 ra.time = now;
                 ra.enemyName = eName;
                 ra.distance = closestDist;
                 ra.angle = std::min(ra.angle, minAngle);
+                ra.enemyPos = aimEnemyPos;
+                ra.hasEnemyPos = math3d::IsValidVec3(aimEnemyPos);
+                ra.enemySoldierPtr = closestEnemy->soldierPtr;
+                ra.enemyControlledPtr = closestEnemy->controlledPtr;
                 updated = true;
                 break;
             }
@@ -709,6 +779,10 @@ void AimAnalyzer::TrackKills(
             ra.enemyName = eName;
             ra.distance = closestDist;
             ra.angle = minAngle;
+            ra.enemyPos = aimEnemyPos;
+            ra.hasEnemyPos = math3d::IsValidVec3(aimEnemyPos);
+            ra.enemySoldierPtr = closestEnemy->soldierPtr;
+            ra.enemyControlledPtr = closestEnemy->controlledPtr;
             recentAimed_.push_back(ra);
         }
     }
@@ -748,12 +822,16 @@ void AimAnalyzer::TrackKills(
                     math3d::Vec3 vPos{};
                     bool hasVPos = false;
                     if (p.hasWorldPos || p.hasPose) {
-                        vPos = EnemyTrackPos(p);
+                        vPos = EnemyHeadPos(p);
                         hasVPos = true;
                     } else if (prev.hasLastPos) {
                         vPos = prev.lastPos;
                         hasVPos = true;
                     }
+                    rd.victimPos = vPos;
+                    rd.hasVictimPos = hasVPos;
+                    rd.victimSoldierPtr = (p.soldierPtr != 0) ? p.soldierPtr : prev.soldierPtr;
+                    rd.victimControlledPtr = (p.controlledPtr != 0) ? p.controlledPtr : prev.controlledPtr;
 
                     if (hasTargetOrigin && hasVPos) {
                         rd.distance = math3d::Vec3Dist(targetOrigin, vPos);
@@ -778,16 +856,20 @@ void AimAnalyzer::TrackKills(
             it->second.isAlive = p.isAlive;
             it->second.deaths = p.deaths;
             if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                it->second.lastPos = EnemyTrackPos(p);
+                it->second.lastPos = EnemyHeadPos(p);
                 it->second.hasLastPos = true;
+                it->second.soldierPtr = p.soldierPtr;
+                it->second.controlledPtr = p.controlledPtr;
             }
         } else {
             PlayerDeathSnap snap{};
             snap.isAlive = p.isAlive;
             snap.deaths = p.deaths;
             if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                snap.lastPos = EnemyTrackPos(p);
+                snap.lastPos = EnemyHeadPos(p);
                 snap.hasLastPos = true;
+                snap.soldierPtr = p.soldierPtr;
+                snap.controlledPtr = p.controlledPtr;
             }
             prevEnemyStates_[p.id] = snap;
         }
@@ -820,6 +902,10 @@ void AimAnalyzer::TrackKills(
                 if (rd.distance <= 0.1f && hasTargetOrigin && kv.second.hasLastPos) {
                     rd.distance = math3d::Vec3Dist(targetOrigin, kv.second.lastPos);
                 }
+                rd.victimPos = kv.second.lastPos;
+                rd.hasVictimPos = kv.second.hasLastPos;
+                rd.victimSoldierPtr = kv.second.soldierPtr;
+                rd.victimControlledPtr = kv.second.controlledPtr;
                 recentDeaths_.push_back(rd);
             }
         }
@@ -840,6 +926,10 @@ void AimAnalyzer::TrackKills(
             pk.time = now;
             pk.killerID = targetPlayer->id;
             pk.killerName = killerName;
+            pk.killerEye = targetOrigin;
+            pk.hasKillerEye = hasTargetOrigin;
+            pk.killerSoldierPtr = targetPlayer->soldierPtr;
+            pk.killerControlledPtr = targetPlayer->controlledPtr;
             if (closestEnemy) {
                 pk.hintVictimID = closestEnemy->id;
                 pk.hintAngle = minAngle;
@@ -883,8 +973,14 @@ void AimAnalyzer::TrackKills(
         if (bestIdx >= 0) {
             auto& matched = recentDeaths_[bestIdx];
             matched.matched = true;
+            raycast::VisResult vis = raycast::VisResult::Unknown;
+            if (it->hasKillerEye && matched.hasVictimPos) {
+                vis = CheckTargetEnemyLos(it->killerEye, matched.victimPos,
+                                          it->killerSoldierPtr, it->killerControlledPtr,
+                                          matched.victimSoldierPtr, matched.victimControlledPtr);
+            }
             RecordKill(now, it->killerName, matched.victimName, matched.victimID,
-                       matched.distance, (matched.aimAngle < 180.0f) ? matched.aimAngle : -1.0f, false);
+                       matched.distance, (matched.aimAngle < 180.0f) ? matched.aimAngle : -1.0f, false, vis);
             it = pendingKills_.erase(it);
         } else if (age >= 0.65f) {
             // Fallback to most recent closely-aimed enemy within 2.5s
@@ -906,10 +1002,16 @@ void AimAnalyzer::TrackKills(
 
             if (bestAimIdx >= 0) {
                 const auto& ra = recentAimed_[bestAimIdx];
+                raycast::VisResult vis = raycast::VisResult::Unknown;
+                if (it->hasKillerEye && ra.hasEnemyPos) {
+                    vis = CheckTargetEnemyLos(it->killerEye, ra.enemyPos,
+                                              it->killerSoldierPtr, it->killerControlledPtr,
+                                              ra.enemySoldierPtr, ra.enemyControlledPtr);
+                }
                 RecordKill(now, it->killerName, ra.enemyName, ra.enemyID,
-                           ra.distance, ra.angle, true);
+                           ra.distance, ra.angle, true, vis);
             } else {
-                RecordKill(now, it->killerName, "Unknown", -1, 0.0f, -1.0f, false);
+                RecordKill(now, it->killerName, "Unknown", -1, 0.0f, -1.0f, false, raycast::VisResult::Unknown);
             }
             it = pendingKills_.erase(it);
         } else {

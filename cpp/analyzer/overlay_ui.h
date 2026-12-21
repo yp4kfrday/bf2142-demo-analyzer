@@ -56,6 +56,7 @@ struct OverlaySettings {
 struct FrameSnapshot {
     float screenW = 1280.0f;
     float screenH = 720.0f;
+    uintptr_t bf2142Base = 0;
     uintptr_t classMgr = 0;
     uintptr_t playerMgr = 0;
     uintptr_t renderer = 0;
@@ -69,6 +70,11 @@ struct FrameSnapshot {
     float closestDist = 0.0f;
 #ifndef DEMO_ONLY_BUILD
     std::vector<game::BoneDiagEntry> targetBoneDiag;
+    uint32_t spottedEventHits = 0;
+    uint32_t spottedLastTeam = 0;
+    uint32_t spottedLastHudEventId = 0;
+    uintptr_t hudMinimapPtr = 0;
+    uint32_t hudMinimapTickCount = 0;
 #endif
 };
 

@@ -2,6 +2,7 @@
 #include "game_state.h"
 #include "math3d.h"
 #include "overlay_ui.h"
+#include "raycast.h"
 #include "safe_mem.h"
 
 #include <windows.h>
@@ -58,6 +59,23 @@ struct CamZoomSlot {
 };
 CamZoomSlot g_camSlots[16] = {};
 size_t g_camSlotNextEvict = 0;
+
+#ifndef DEMO_ONLY_BUILD
+using FnSpottedExecute = uint8_t(__thiscall*)(void*, void*);
+using FnHudMinimapTick = void(__thiscall*)(void*, float);
+
+FnSpottedExecute g_origSpottedExecute = nullptr;
+FnHudMinimapTick g_origHudMinimapTick = nullptr;
+void* g_targetSpottedExecute = nullptr;
+void* g_targetHudMinimapTick = nullptr;
+bool g_diagHooksInstalled = false;
+
+std::atomic<uint32_t> g_spottedEventHits{0};
+std::atomic<uint32_t> g_spottedLastTeam{0};
+std::atomic<uint32_t> g_spottedLastHudEventId{0};
+std::atomic<uintptr_t> g_lastHudMinimapPtr{0};
+std::atomic<uint32_t> g_hudMinimapTickCount{0};
+#endif
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_requestUnload{false};
@@ -594,6 +612,63 @@ void EnsureEngineCamHooksInstalled(uintptr_t renderer, uintptr_t activeCam) {
     g_camHooksInstalled = (g_targetCamSetFov != nullptr);
 }
 
+#ifndef DEMO_ONLY_BUILD
+uint8_t __fastcall HookedSpottedExecute(void* self, void* /*edx*/, void* arg) {
+    g_spottedEventHits.fetch_add(1, std::memory_order_relaxed);
+    if (self) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
+        uint8_t team = 0;
+        uint32_t hudEvtId = 0;
+        if (safemem::SafeRead<uint8_t>(addr + 0x10, team)) {
+            g_spottedLastTeam.store(team, std::memory_order_relaxed);
+        }
+        if (safemem::SafeRead<uint32_t>(addr + 0x20, hudEvtId)) {
+            g_spottedLastHudEventId.store(hudEvtId, std::memory_order_relaxed);
+        }
+    }
+    return g_origSpottedExecute ? g_origSpottedExecute(self, arg) : 1;
+}
+
+void __fastcall HookedHudMinimapTick(void* self, void* /*edx*/, float dt) {
+    g_lastHudMinimapPtr.store(reinterpret_cast<uintptr_t>(self), std::memory_order_relaxed);
+    g_hudMinimapTickCount.fetch_add(1, std::memory_order_relaxed);
+    if (g_origHudMinimapTick) {
+        g_origHudMinimapTick(self, dt);
+    }
+}
+
+void EnsureDiagProbeHooksInstalled(uintptr_t bf2142Base) {
+    if (g_diagHooksInstalled || bf2142Base == 0) {
+        return;
+    }
+    // BF2142.exe v1.51 RVAs (ImageBase 0x00400000):
+    // - SpottedEvent::execute = 0x0050E910 (RVA 0x10E910)
+    // - HudMinimap::tickSpottedIcons = 0x007840C0 (RVA 0x3840C0)
+    const uintptr_t addrSpotted = bf2142Base + 0x10E910;
+    const uintptr_t addrMinimap = bf2142Base + 0x3840C0;
+
+    if (safemem::IsExecutableAddr(addrSpotted)) {
+        void* tgt = reinterpret_cast<void*>(addrSpotted);
+        if (MH_CreateHook(tgt, reinterpret_cast<LPVOID>(&HookedSpottedExecute),
+                          reinterpret_cast<LPVOID*>(&g_origSpottedExecute)) == MH_OK) {
+            if (MH_EnableHook(tgt) == MH_OK) {
+                g_targetSpottedExecute = tgt;
+            }
+        }
+    }
+    if (safemem::IsExecutableAddr(addrMinimap)) {
+        void* tgt = reinterpret_cast<void*>(addrMinimap);
+        if (MH_CreateHook(tgt, reinterpret_cast<LPVOID>(&HookedHudMinimapTick),
+                          reinterpret_cast<LPVOID*>(&g_origHudMinimapTick)) == MH_OK) {
+            if (MH_EnableHook(tgt) == MH_OK) {
+                g_targetHudMinimapTick = tgt;
+            }
+        }
+    }
+    g_diagHooksInstalled = true;
+}
+#endif
+
 void CleanupOnRenderThread() {
     RestoreAllZoomedCameras();
     g_reader.RestoreCameraDefaultFOV();
@@ -652,6 +727,15 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
     snap.screenH = screenH;
 
     g_reader.ResolveManagers(snap.classMgr, snap.playerMgr, snap.renderer);
+    snap.bf2142Base = g_reader.BF2142Base();
+#ifndef DEMO_ONLY_BUILD
+    EnsureDiagProbeHooksInstalled(snap.bf2142Base);
+    snap.spottedEventHits = g_spottedEventHits.load(std::memory_order_relaxed);
+    snap.spottedLastTeam = g_spottedLastTeam.load(std::memory_order_relaxed);
+    snap.spottedLastHudEventId = g_spottedLastHudEventId.load(std::memory_order_relaxed);
+    snap.hudMinimapPtr = g_lastHudMinimapPtr.load(std::memory_order_relaxed);
+    snap.hudMinimapTickCount = g_hudMinimapTickCount.load(std::memory_order_relaxed);
+#endif
     snap.activeCam = g_reader.ReadCamera(snap.renderer, snap.cam);
     EnsureEngineCamHooksInstalled(snap.renderer, snap.activeCam);
     if (snap.cam.vpWidth <= 100.0f || snap.cam.vpHeight <= 100.0f) {
@@ -892,9 +976,16 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
     }
 
     math3d::Vec3 aimPt{};
+    snap.bf2142Base = g_reader.BF2142Base();
     snap.closestEnemy = aim::AimAnalyzer::FindClosestEnemy(
         snap.targetPlayer, alivePlayers, aimPt, snap.minAngle, snap.closestDist);
     if (snap.players.validList) {
+#ifdef DEMO_ONLY_BUILD
+        const bool allowLos = snap.demoState.demoActive;
+#else
+        const bool allowLos = true;
+#endif
+        g_analyzer.SetLosContext(snap.bf2142Base, allowLos);
         g_analyzer.ProcessFrame(snap.targetPlayer, snap.closestEnemy, snap.minAngle, snap.closestDist, snap.demoState.demoActive);
         g_analyzer.TrackKills(snap.targetPlayer, allPlayers, snap.closestEnemy, snap.minAngle, snap.closestDist);
     }
@@ -1066,6 +1157,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     HMODULE selfMod = static_cast<HMODULE>(lpParam);
     safemem::InitModulePaths(selfMod);
     safemem::InstallVectoredCrashLogger();
+    raycast::InstallVehGuard();
 
     g_analyzer.OpenLog(safemem::GetPathNextToDll("aim_log.txt"));
 
@@ -1081,6 +1173,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (!QueryD3D9DeviceVTable(d3d9Vtbl, 119)) {
         safemem::LogCrash("Failed to query IDirect3DDevice9 vtable");
         g_analyzer.FlushAndClose();
+        raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
         return 1;
@@ -1092,6 +1185,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (MH_Initialize() != MH_OK) {
         safemem::LogCrash("MH_Initialize failed");
         g_analyzer.FlushAndClose();
+        raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
         return 1;
@@ -1103,6 +1197,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
         safemem::LogCrash("MH_CreateHook / MH_EnableHook failed");
         MH_Uninitialize();
         g_analyzer.FlushAndClose();
+        raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
         return 1;
@@ -1125,6 +1220,10 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     }
 
     MH_DisableHook(MH_ALL_HOOKS);
+#ifndef DEMO_ONLY_BUILD
+    if (g_targetHudMinimapTick) MH_RemoveHook(g_targetHudMinimapTick);
+    if (g_targetSpottedExecute) MH_RemoveHook(g_targetSpottedExecute);
+#endif
     if (g_targetRendSetCam2) MH_RemoveHook(g_targetRendSetCam2);
     if (g_targetRendSetCam1) MH_RemoveHook(g_targetRendSetCam1);
     if (g_targetCamGetFrustum) MH_RemoveHook(g_targetCamGetFrustum);
@@ -1135,6 +1234,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     Sleep(40); // Ensure no thread is inside hook trampoline before uninitializing
     MH_Uninitialize();
 
+    raycast::RemoveVehGuard();
     safemem::RemoveVectoredCrashLogger();
     g_running.store(false, std::memory_order_release);
 

@@ -2,6 +2,7 @@
 
 #include "game_state.h"
 #include "math3d.h"
+#include "raycast.h"
 
 #include <chrono>
 #include <cstdint>
@@ -73,6 +74,7 @@ public:
 
     void PauseOnDeath(int32_t targetID, const std::string& targetName);
     void Reset(int32_t targetID, const std::string& targetName, const char* reason);
+    void SetLosContext(uintptr_t bf2142Base, bool allowLos);
     void ProcessFrame(const game::PlayerInfo* targetPlayer, const game::PlayerInfo* closestEnemy, float minAngle, float closestDist, bool recordTelemetry = true);
     void TrackKills(
         const game::PlayerInfo* targetPlayer,
@@ -102,6 +104,8 @@ private:
         int32_t deaths = 0;
         math3d::Vec3 lastPos{};
         bool hasLastPos = false;
+        uintptr_t soldierPtr = 0;
+        uintptr_t controlledPtr = 0;
     };
 
     struct RecentEnemyDeath {
@@ -111,6 +115,10 @@ private:
         float distance = 0.0f;
         float aimAngle = 999.0f;
         bool matched = false;
+        math3d::Vec3 victimPos{};
+        bool hasVictimPos = false;
+        uintptr_t victimSoldierPtr = 0;
+        uintptr_t victimControlledPtr = 0;
     };
 
     struct PendingKill {
@@ -119,6 +127,10 @@ private:
         std::string killerName;
         int32_t hintVictimID = -1;
         float hintAngle = 999.0f;
+        math3d::Vec3 killerEye{};
+        bool hasKillerEye = false;
+        uintptr_t killerSoldierPtr = 0;
+        uintptr_t killerControlledPtr = 0;
     };
 
     struct RecentAimedEnemy {
@@ -127,9 +139,20 @@ private:
         std::string enemyName;
         float distance = 0.0f;
         float angle = 999.0f;
+        math3d::Vec3 enemyPos{};
+        bool hasEnemyPos = false;
+        uintptr_t enemySoldierPtr = 0;
+        uintptr_t enemyControlledPtr = 0;
     };
 
     void ClearKillTracking(bool clearFeed);
+    raycast::VisResult CheckTargetEnemyLos(
+        const math3d::Vec3& startEye,
+        const math3d::Vec3& endPt,
+        uintptr_t targetSoldier,
+        uintptr_t targetControlled,
+        uintptr_t enemySoldier,
+        uintptr_t enemyControlled) const;
     void RecordKill(
         std::chrono::steady_clock::time_point now,
         const std::string& killerName,
@@ -137,10 +160,11 @@ private:
         int32_t victimID,
         float distance,
         float aimAngle,
-        bool inferredFromAim);
+        bool inferredFromAim,
+        raycast::VisResult vis);
     void WriteLog(const char* fmt, ...);
     void ClearLockState();
-    void CheckSnap(std::chrono::steady_clock::time_point now, const std::string& targetName);
+    void CheckSnap(std::chrono::steady_clock::time_point now, const game::PlayerInfo& target, const game::PlayerInfo* enemy);
     void StartLock(std::chrono::steady_clock::time_point now, const game::PlayerInfo& target, const game::PlayerInfo& enemy, float angle, float dist);
     void UpdateLock(std::chrono::steady_clock::time_point now, bool isNewTick, float tickDt, const game::PlayerInfo& target, const game::PlayerInfo* enemy, float angle, float dist);
     void FinalizeLock(std::chrono::steady_clock::time_point now, const std::string& targetName);
@@ -186,6 +210,15 @@ private:
     float currentLockDuration_ = 0.0f;
     float currentZoomFactor_ = 1.0f;
     float lockMinZoomFactor_ = 1.0f;
+    math3d::Vec3 lockLastTargetEye_{};
+    math3d::Vec3 lockLastEnemyPt_{};
+    uintptr_t lockTargetSoldierPtr_ = 0;
+    uintptr_t lockTargetControlledPtr_ = 0;
+    uintptr_t lockEnemySoldierPtr_ = 0;
+    uintptr_t lockEnemyControlledPtr_ = 0;
+
+    uintptr_t losBf2142Base_ = 0;
+    bool losAllowed_ = false;
 
     bool hasPrevTargetKills_ = false;
     int32_t prevTargetKills_ = 0;

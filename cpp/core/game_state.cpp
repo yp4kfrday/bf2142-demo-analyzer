@@ -765,6 +765,7 @@ PlayerListResult GameReader::ReadPlayers(uintptr_t playerMgr, const math3d::Vec3
             //    with fallback to CPlayer + 0x88 -> +0x04
             uintptr_t activeRootObj = 0, pcoMatAddr = 0;
             math3d::Vec3 pcoPos{};
+            math3d::Mat4 pcoWorldMat{};
             bool hasPco = false;
 
             uintptr_t vtPco = 0;
@@ -773,9 +774,8 @@ PlayerListResult GameReader::ReadPlayers(uintptr_t playerMgr, const math3d::Vec3
                 uint8_t fl = 0;
                 if (safemem::SafeRead<uint8_t>(vtPco + offsets::kObjectFlags, fl) && (fl & offsets::kObjectFlagDead) == 0) {
                     activeRootObj = GetRootWorldObject(vtPco);
-                    math3d::Mat4 pcoMat{};
-                    if (ResolveObjectWorldMatrix(activeRootObj, pcoMat, pcoMatAddr)) {
-                        math3d::Vec3 cand{pcoMat.m[3][0], pcoMat.m[3][1], pcoMat.m[3][2]};
+                    if (ResolveObjectWorldMatrix(activeRootObj, pcoWorldMat, pcoMatAddr)) {
+                        math3d::Vec3 cand{pcoWorldMat.m[3][0], pcoWorldMat.m[3][1], pcoWorldMat.m[3][2]};
                         if (IsValidWorldPos(cand)) {
                             pcoPos = cand;
                             hasPco = true;
@@ -785,9 +785,8 @@ PlayerListResult GameReader::ReadPlayers(uintptr_t playerMgr, const math3d::Vec3
             }
             if (!hasPco) {
                 uint8_t pcoFlags = 0;
-                math3d::Mat4 pcoMatTmp{};
                 hasPco = ReadAliveObjectFromWrapper(
-                    playerPtr + offsets::kPlayerControlWrap, activeRootObj, pcoFlags, pcoPos, pcoMatAddr, pcoMatTmp);
+                    playerPtr + offsets::kPlayerControlWrap, activeRootObj, pcoFlags, pcoPos, pcoMatAddr, pcoWorldMat);
             }
 
             // Accurate InVehicle detection:
@@ -803,20 +802,46 @@ PlayerListResult GameReader::ReadPlayers(uintptr_t playerMgr, const math3d::Vec3
             }
 
             math3d::Vec3 worldPos{};
+            math3d::Vec3 bodyForward{};
+            bool hasBodyForward = false;
             uintptr_t activeMatAddr = 0;
             bool hasWorldPos = false;
+            const math3d::Mat4* activeWorldMat = nullptr;
             if (inVeh && hasPco) {
                 worldPos = pcoPos;
                 activeMatAddr = pcoMatAddr;
+                activeWorldMat = &pcoWorldMat;
                 hasWorldPos = true;
             } else if (hasSoldier) {
                 worldPos = soldierPos;
                 activeMatAddr = soldierMatAddr;
+                activeWorldMat = &soldierWorldMat;
                 hasWorldPos = true;
             } else if (hasPco) {
                 worldPos = pcoPos;
                 activeMatAddr = pcoMatAddr;
+                activeWorldMat = &pcoWorldMat;
                 hasWorldPos = true;
+            }
+
+            if (activeWorldMat) {
+                const math3d::Vec3 rawFwd{activeWorldMat->m[2][0], activeWorldMat->m[2][1], activeWorldMat->m[2][2]};
+                const float fLen = math3d::Vec3Len(rawFwd);
+                if (math3d::IsValidVec3(rawFwd) && fLen > 0.5f && fLen < 1.5f) {
+                    bodyForward = {rawFwd.x / fLen, rawFwd.y / fLen, rawFwd.z / fLen};
+                    hasBodyForward = true;
+                }
+            }
+
+            // In BattleRecorder demos, CViewMatrix (+0x84) often freezes on stale spawn coords/lookDir
+            // for non-followed players while their CSoldier/PCO WorldMatrix stays live.
+            // Reject stale CViewMatrix pose when EyePos drifts far from live WorldPos.
+            if (hasPose && hasWorldPos) {
+                const float maxEyeDrift = inVeh ? 12.0f : 4.5f;
+                if (math3d::Vec3Dist(eyePos, worldPos) > maxEyeDrift) {
+                    hasPose = false;
+                    lookDir = {};
+                }
             }
 
             bool isAlive = false;
@@ -882,6 +907,8 @@ PlayerListResult GameReader::ReadPlayers(uintptr_t playerMgr, const math3d::Vec3
             info.headPos = headPos;
             info.eyePos = eyePos;
             info.lookDir = lookDir;
+            info.bodyForward = bodyForward;
+            info.hasBodyForward = hasBodyForward;
             info.rawEyePos = rawEyePos;
             info.rawLookDir = rawLookDir;
             info.hasRawEye = hasRawEye;
