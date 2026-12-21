@@ -3,6 +3,7 @@ project(bf2142_demo_analyzer LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "This project targets 32-bit x86 BF2142.exe (sizeof(void*) must be 4). Configure with a 32-bit x86 toolchain.")
@@ -67,14 +68,30 @@ if(MINGW OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     list(APPEND COMMON_LINK_OPTS -static-libgcc -static-libstdc++ -Wl,--kill-at)
 endif()
 
+# Shared core sources reused across analyzer and follow-bot targets
+set(CORE_SOURCES
+    core/safe_mem.cpp
+    core/math3d.cpp
+    core/game_state.cpp
+    core/raycast.cpp
+)
+
+set(ANALYZER_SOURCES
+    analyzer/aim_analyzer.cpp
+    analyzer/overlay_ui.cpp
+    analyzer/dllmain.cpp
+)
+
+set(BOT_SOURCES
+    bot/dinput_hook.cpp
+    bot/follow_logic.cpp
+    bot/bot_main.cpp
+)
+
 # 3. Internal DX9 Demo Analyzer Library (bf2142_internal.dll)
 add_library(bf2142_internal SHARED
-    src/safe_mem.cpp
-    src/math3d.cpp
-    src/game_state.cpp
-    src/aim_analyzer.cpp
-    src/overlay_ui.cpp
-    src/dllmain.cpp
+    ${CORE_SOURCES}
+    ${ANALYZER_SOURCES}
 )
 set_target_properties(bf2142_internal PROPERTIES
     PREFIX ""
@@ -82,7 +99,11 @@ set_target_properties(bf2142_internal PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
-target_include_directories(bf2142_internal PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(bf2142_internal PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/analyzer"
+)
 target_compile_definitions(bf2142_internal PRIVATE ${COMMON_COMPILE_DEFS})
 target_compile_options(bf2142_internal PRIVATE ${COMMON_COMPILE_OPTS})
 target_link_options(bf2142_internal PRIVATE ${COMMON_LINK_OPTS})
@@ -90,12 +111,8 @@ target_link_libraries(bf2142_internal PRIVATE minhook imgui d3d9 user32 gdi32 ke
 
 # 3b. Shared / Demo-Only Build (bf2142_internal_shared.dll) — disabled outside BattleRecorder demos, stripped
 add_library(bf2142_internal_shared SHARED
-    src/safe_mem.cpp
-    src/math3d.cpp
-    src/game_state.cpp
-    src/aim_analyzer.cpp
-    src/overlay_ui.cpp
-    src/dllmain.cpp
+    ${CORE_SOURCES}
+    ${ANALYZER_SOURCES}
 )
 set_target_properties(bf2142_internal_shared PROPERTIES
     PREFIX ""
@@ -103,7 +120,11 @@ set_target_properties(bf2142_internal_shared PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
-target_include_directories(bf2142_internal_shared PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(bf2142_internal_shared PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/analyzer"
+)
 target_compile_definitions(bf2142_internal_shared PRIVATE ${COMMON_COMPILE_DEFS} DEMO_ONLY_BUILD)
 target_compile_options(bf2142_internal_shared PRIVATE ${COMMON_COMPILE_OPTS})
 if(MINGW OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -115,9 +136,9 @@ target_link_libraries(bf2142_internal_shared PRIVATE minhook imgui d3d9 user32 g
 
 # 3c. Lightweight 32-bit x86 Proxy DLL (dinput8.dll) — loads bf2142_internal_shared.dll from same folder
 add_library(dinput8_proxy SHARED
-    proxy/dinput8_proxy.cpp
-    proxy/dinput8.def
-    proxy/dinput8.rc
+    tools/proxy/dinput8_proxy.cpp
+    tools/proxy/dinput8.def
+    tools/proxy/dinput8.rc
 )
 set_target_properties(dinput8_proxy PROPERTIES
     PREFIX ""
@@ -136,10 +157,8 @@ target_link_libraries(dinput8_proxy PRIVATE kernel32)
 
 # 3d. Standalone Follow-Bot DLL for Second Client Testing (bf2142_follow_bot.dll)
 add_library(bf2142_follow_bot SHARED
-    src/safe_mem.cpp
-    src/math3d.cpp
-    src/game_state.cpp
-    bot/follow_bot_main.cpp
+    ${CORE_SOURCES}
+    ${BOT_SOURCES}
 )
 set_target_properties(bf2142_follow_bot PROPERTIES
     PREFIX ""
@@ -147,7 +166,11 @@ set_target_properties(bf2142_follow_bot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
-target_include_directories(bf2142_follow_bot PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(bf2142_follow_bot PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/bot"
+)
 target_compile_definitions(bf2142_follow_bot PRIVATE ${COMMON_COMPILE_DEFS})
 target_compile_options(bf2142_follow_bot PRIVATE ${COMMON_COMPILE_OPTS})
 target_link_options(bf2142_follow_bot PRIVATE ${COMMON_LINK_OPTS})
@@ -155,7 +178,7 @@ target_link_libraries(bf2142_follow_bot PRIVATE minhook imgui d3d9 dinput8 dxgui
 
 # 4. 32-bit Demo Plugin Loader (bf2142_injector.exe)
 add_executable(bf2142_injector
-    injector/main.cpp
+    tools/injector/main.cpp
 )
 set_target_properties(bf2142_injector PROPERTIES
     OUTPUT_NAME "bf2142_injector"
