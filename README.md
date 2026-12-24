@@ -44,12 +44,18 @@ cmake -S cpp -B cpp/build -G Ninja `
   -DCMAKE_BUILD_TYPE=Release
 
 cmake --build cpp/build -j 8
+ctest --test-dir cpp/build --output-on-failure
 ```
 
-CMake автоматически генерирует `cpp/build/compile_commands.json` (`CMAKE_EXPORT_COMPILE_COMMANDS ON`) для корректной работы IntelliSense / clangd и собирает в корень проекта 5 бинарников:
+Unit-тесты (`test_math3d`, `test_aim_analyzer`) запускаются автономно через `CTest` без `BF2142.exe` и DirectX 9.
+
+CMake автоматически генерирует `cpp/build/compile_commands.json` (`CMAKE_EXPORT_COMPILE_COMMANDS ON`) для корректной работы IntelliSense / clangd и собирает в корень проекта 4 бинарника:
 
 - `bf2142_internal.dll` — полная версия анализатора для разработки
 - `bf2142_internal_shared.dll` — облегчённая `DEMO_ONLY_BUILD`-версия для админов
 - `dinput8.dll` — прокси-загрузчик для `bf2142_internal_shared.dll`
-- `bf2142_follow_bot.dll` — тестовый follow-бот для второго клиента на локальном сервере
 - `bf2142_injector.exe` — консольный загрузчик DLL для разработки
+
+## Участие в разработке и лицензия
+
+См. [CONTRIBUTING.md](CONTRIBUTING.md) для правил форков/PR и [LICENSE](LICENSE) (MIT).

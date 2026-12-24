@@ -1,4 +1,4 @@
-# Compiled binaries & libraries (publish via GitHub Releases instead)
+# Compiled binaries, libraries & release archives (publish via GitHub Releases instead)
 *.exe
 *.exe~
 *.dll
@@ -9,12 +9,14 @@
 *.a
 *.obj
 *.o
+*.rar
+*.zip
+*.7z
 
 # Runtime logs, dumps & local personal configs
 aim_log.txt
 crash.log
 dump.txt
-bot.ini
 *.log
 *.dmp
 *.tmp

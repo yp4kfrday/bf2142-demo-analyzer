@@ -68,7 +68,7 @@ if(MINGW OR CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     list(APPEND COMMON_LINK_OPTS -static-libgcc -static-libstdc++ -Wl,--kill-at)
 endif()
 
-# Shared core sources reused across analyzer and follow-bot targets
+# Shared core sources
 set(CORE_SOURCES
     core/safe_mem.cpp
     core/math3d.cpp
@@ -80,12 +80,6 @@ set(ANALYZER_SOURCES
     analyzer/aim_analyzer.cpp
     analyzer/overlay_ui.cpp
     analyzer/dllmain.cpp
-)
-
-set(BOT_SOURCES
-    bot/dinput_hook.cpp
-    bot/follow_logic.cpp
-    bot/bot_main.cpp
 )
 
 # 3. Internal DX9 Demo Analyzer Library (bf2142_internal.dll)
@@ -155,27 +149,6 @@ else()
 endif()
 target_link_libraries(dinput8_proxy PRIVATE kernel32)
 
-# 3d. Standalone Follow-Bot DLL for Second Client Testing (bf2142_follow_bot.dll)
-add_library(bf2142_follow_bot SHARED
-    ${CORE_SOURCES}
-    ${BOT_SOURCES}
-)
-set_target_properties(bf2142_follow_bot PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "bf2142_follow_bot"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
-)
-target_include_directories(bf2142_follow_bot PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/core"
-    "${CMAKE_CURRENT_SOURCE_DIR}/bot"
-)
-target_compile_definitions(bf2142_follow_bot PRIVATE ${COMMON_COMPILE_DEFS})
-target_compile_options(bf2142_follow_bot PRIVATE ${COMMON_COMPILE_OPTS})
-target_link_options(bf2142_follow_bot PRIVATE ${COMMON_LINK_OPTS})
-target_link_libraries(bf2142_follow_bot PRIVATE minhook imgui d3d9 dinput8 dxguid user32 gdi32 kernel32)
-
 # 4. 32-bit Demo Plugin Loader (bf2142_injector.exe)
 add_executable(bf2142_injector
     tools/injector/main.cpp
@@ -188,3 +161,38 @@ target_compile_definitions(bf2142_injector PRIVATE ${COMMON_COMPILE_DEFS})
 target_compile_options(bf2142_injector PRIVATE ${COMMON_COMPILE_OPTS})
 target_link_options(bf2142_injector PRIVATE -static-libgcc -static-libstdc++)
 target_link_libraries(bf2142_injector PRIVATE kernel32 user32 advapi32)
+
+# 5. Standalone C++ Unit Tests (CTest — no BF2142.exe or DX9 required)
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_math3d
+        tests/test_math3d.cpp
+        core/math3d.cpp
+    )
+    target_include_directories(test_math3d PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+    target_compile_definitions(test_math3d PRIVATE ${COMMON_COMPILE_DEFS})
+    target_compile_options(test_math3d PRIVATE ${COMMON_COMPILE_OPTS})
+    target_link_options(test_math3d PRIVATE ${COMMON_LINK_OPTS})
+    add_test(NAME math3d_tests COMMAND test_math3d)
+
+    add_executable(test_aim_analyzer
+        tests/test_aim_analyzer.cpp
+        core/math3d.cpp
+        core/safe_mem.cpp
+        core/raycast.cpp
+        analyzer/aim_analyzer.cpp
+    )
+    target_include_directories(test_aim_analyzer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/analyzer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+    target_compile_definitions(test_aim_analyzer PRIVATE ${COMMON_COMPILE_DEFS})
+    target_compile_options(test_aim_analyzer PRIVATE ${COMMON_COMPILE_OPTS})
+    target_link_options(test_aim_analyzer PRIVATE ${COMMON_LINK_OPTS})
+    target_link_libraries(test_aim_analyzer PRIVATE kernel32)
+    add_test(NAME aim_analyzer_tests COMMAND test_aim_analyzer)
+endif()
