@@ -13,6 +13,23 @@ The shared build (`bf2142_internal_shared.dll`) is strictly locked to active Bat
 - **First-Person POV** — attaches the camera to any watched player with synced ADS/scope magnification (`CPlayer + 0xC0`), smooth input suppression (with `Q` speed-wheel passthrough), and playback speed control (`5%`–`1000%` via `TimeManager`).
 - **Aim Telemetry & Kill Feed** — logs `[SNAP]`, `[LOCK]`, and `[KILL]` events with `[VISIBLE]` / `[BEHIND WALL]` tags to `aim_log.txt`, plus a rolling 5-second sparkline and server-wide kill feed.
 - **In-Game Settings & Keybinds** — every option and hotkey is configurable inside the `F1` menu and auto-saved to `demoanal.ini`.
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/23e8653e-10c1-4257-9a30-b148cd63f65f" width="100%" alt="Tab scoreboard and playback bar" />
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center" valign="middle">
+      <img src="https://github.com/user-attachments/assets/04901c8a-56fd-477c-b612-b42c7e13f517" height="320" alt="F1 settings menu" />
+    </td>
+    <td align="center" valign="middle">
+      <img src="https://github.com/user-attachments/assets/7bf9db9e-ddf7-4bf6-b8a3-8e9999134414" height="320" alt="Intel radar" />
+    </td>
+  </tr>
+</table>
+
+
+
 
 ## Quick Start (Demo-Only Build)
 
