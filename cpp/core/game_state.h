@@ -12,6 +12,13 @@ namespace game {
 namespace offsets {
     // Module RVAs
     constexpr uint32_t kGameStatic          = 0x61B5D8; // BF2142.exe -> 0x00A1B5D8 (Game*)
+    constexpr uint32_t kMainMenuStatic      = 0x60F7A8; // BF2142.exe -> 0x00A0F7A8 (MainMenu* != 0 when main/frontend menu active, verified at 0x0040C168 / 0x0040C20B)
+    constexpr uint32_t kBF2MenuStatic       = 0x72D148; // BF2142.exe -> 0x00B2D148 (BF2Menu*, verified at 0x0040C214 / 0x0040D3AC)
+    constexpr uint32_t kBF2MenuActiveFlag   = 0x4E;     // BF2Menu + 0x4E = uint8 isMenuActive() (vt[+0x154] at 0x007524D0)
+    constexpr uint32_t kBF2MenuState270     = 0x270;    // BF2Menu + 0x270 = int32 menu state (vt[+0x228] at 0x004C2DB0)
+    constexpr uint32_t kTimeManagerStatic   = 0x67D060; // BF2142.exe -> 0x00A7D060 (TimeManager* / SystemTimer*)
+    constexpr uint32_t kTimeMgrSimRatePct   = 0x08;     // TimeManager + 0x08 = int32 simulationRate percent (100 = 1.00x, 5..1000, verified at 0x004B3B90 / 0x0065C150)
+    constexpr uint32_t kDemoControlIidAddr  = 0x518C34; // BF2142.exe -> 0x00918C34 (IID_IDemoControl for Game->vt[0x0C])
     constexpr uint32_t kClassManagerStatic  = 0x67D068; // BF2142.exe -> 0x00A7D068
     constexpr uint32_t kPlayerManagerStatic = 0x685228; // BF2142.exe -> 0x00A85228
     constexpr uint32_t kBoneNameTableVecBeg = 0x7639D8; // BF2142.exe -> 0x00B639D8 (std::vector<std::string>::begin, stride 0x1C)
@@ -27,6 +34,8 @@ namespace offsets {
     constexpr uint32_t kReplayCamFreeCamPtr = 0x0C;  // ObjPtr<MultiPlayerFreeCamera>* -> +0x04
     constexpr uint32_t kReplayCamMode       = 0x10;  // int32: 0 = FreeCam, 1 = FollowPlayer
     constexpr uint32_t kReplayCamMatrix     = 0x18;  // Mat4 stored FreeCam matrix
+    constexpr size_t   kVtDemoCtrlRestart   = 0x48;  // void IDemoControl::restartDemo() (verified at 0x004249DF)
+    constexpr size_t   kVtDemoCtrlTogglePse = 0x5C;  // void IDemoControl::toggleDemoPauseOrPlay() (verified at 0x00424BA5)
 
     // CRenderer & ActiveCamera (RendDX9.dll)
     constexpr uint32_t kRendererActiveCam   = 0xF8;
@@ -116,10 +125,32 @@ struct DemoState {
     uintptr_t replayCamPtr = 0;
     uintptr_t freeCamPtr = 0;
     uintptr_t freeCamMatAddr = 0; // Verified via FreeCam->vt[0x78]() or +0x88/+0x98
+    uintptr_t timeMgrPtr = 0;
+    uintptr_t simRateAddr = 0;
+    int32_t simRatePct = 100;
+    uintptr_t mainMenuPtr = 0;
+    uintptr_t bf2MenuPtr = 0;
+    bool bf2MenuActive = false;
+    int32_t bf2MenuState = 0;
+    bool inMenu = false;
     bool demoActive = false;
+    bool demoPaused = false;
+    float playbackSpeed = 1.0f;
+    bool hasPlaybackSpeed = false;
     int32_t cameraMode = 0;
     int32_t followedPlayerID = -1;
 };
+
+#ifndef DEMO_ONLY_BUILD
+struct SpeedWriteDiag {
+    uintptr_t addr = 0;
+    int32_t beforePct = 0;
+    int32_t requestedPct = 0;
+    int32_t afterPct = 0;
+    bool attempted = false;
+    bool verified = false;
+};
+#endif
 
 struct BoneSegment {
     math3d::Vec3 a{};
@@ -201,6 +232,11 @@ public:
 
     bool SetDemoCameraMode(int32_t mode);
     bool SetDemoFollowPlayer(int32_t playerID, bool keepFreeCam);
+    bool ReadDemoPlaybackSpeed(float& outSpeed) const;
+    bool SetDemoPlaybackSpeed(float speed);
+    void RestoreDemoPlaybackSpeed();
+    bool RestartDemoPlayback();
+    bool ToggleDemoPause();
     bool ApplyFirstPersonPOV(const DemoState& st, uintptr_t activeCam, const PlayerInfo& target, float forwardOffset);
     bool ApplyCameraZoomFOV(uintptr_t activeCam, float zoomFactor);
     void RestoreCameraDefaultFOV(uintptr_t activeCam = 0);
@@ -214,6 +250,7 @@ public:
 #ifndef DEMO_ONLY_BUILD
     // Inspects a soldier's full bone table (names, parents, local coords) for F10/F2 dump.txt diagnostics.
     bool InspectSoldierBones(uintptr_t soldierPtr, std::vector<BoneDiagEntry>& outEntries);
+    const SpeedWriteDiag& LastSpeedWrite() const { return lastSpeedWrite_; }
 #endif
 
 private:
@@ -237,8 +274,12 @@ private:
     std::unordered_map<uintptr_t, CachedSkelTopology> skelTopoCache_;
     int badMgrFrames_ = 0;
     bool povFovModified_ = false;
+    bool playbackSpeedModified_ = false;
     float savedBaseFovRad_ = offsets::kDefaultBaseFovRad;
     uintptr_t lastActiveCam_ = 0;
+#ifndef DEMO_ONLY_BUILD
+    SpeedWriteDiag lastSpeedWrite_{};
+#endif
 };
 
 } // namespace game

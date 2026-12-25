@@ -543,6 +543,27 @@ DemoState GameReader::ReadDemoState() {
     if (!RefreshModules()) {
         return st;
     }
+
+    // Verified BF2142.exe v1.51 main-loop menu check (0x0040C20B..0x0040C228):
+    //   1) *(BF2142.exe + 0x60F7A8) != 0 -> MainMenu / Front-End Swiff UI is open
+    //   2) *(BF2142.exe + 0x72D148) -> +0x4E != 0 -> BF2Menu::isMenuActive() (vt[+0x154])
+    uintptr_t mainMenu = 0;
+    if (safemem::SafeRead<uintptr_t>(bf2142Base_ + offsets::kMainMenuStatic, mainMenu) &&
+        mainMenu >= safemem::kMinUserAddr && mainMenu < safemem::kMaxUserAddr) {
+        st.mainMenuPtr = mainMenu;
+    }
+    uintptr_t bf2Menu = 0;
+    if (safemem::SafeRead<uintptr_t>(bf2142Base_ + offsets::kBF2MenuStatic, bf2Menu) &&
+        safemem::IsReadableRange(bf2Menu, 0x280)) {
+        st.bf2MenuPtr = bf2Menu;
+        uint8_t active4E = 0;
+        if (safemem::SafeRead<uint8_t>(bf2Menu + offsets::kBF2MenuActiveFlag, active4E)) {
+            st.bf2MenuActive = (active4E != 0);
+        }
+        safemem::SafeRead<int32_t>(bf2Menu + offsets::kBF2MenuState270, st.bf2MenuState);
+    }
+    st.inMenu = (st.mainMenuPtr != 0) || st.bf2MenuActive;
+
     uint32_t gamePtr = 0;
     if (!safemem::SafeRead<uint32_t>(bf2142Base_ + offsets::kGameStatic, gamePtr) ||
         !safemem::IsReadableRange(gamePtr, 0x160)) {
@@ -561,7 +582,25 @@ DemoState GameReader::ReadDemoState() {
     uint8_t stoppedFlag = 1;
     if (!safemem::SafeRead<uint32_t>(demoRec + offsets::kDemoRecActiveFlag, activeFlag) ||
         !safemem::SafeRead<uint8_t>(demoRec + offsets::kDemoRecStoppedFlag, stoppedFlag) ||
-        activeFlag == 0 || stoppedFlag != 0) {
+        activeFlag == 0) {
+        return st;
+    }
+
+    uintptr_t timeMgr = 0;
+    if (safemem::SafeRead<uintptr_t>(bf2142Base_ + offsets::kTimeManagerStatic, timeMgr) &&
+        safemem::IsReadableRange(timeMgr, 0x24)) {
+        st.timeMgrPtr = timeMgr;
+        st.simRateAddr = timeMgr + offsets::kTimeMgrSimRatePct;
+        int32_t pct = 100;
+        if (safemem::SafeRead<int32_t>(st.simRateAddr, pct) && pct >= 1 && pct <= 1000) {
+            st.simRatePct = pct;
+            st.playbackSpeed = static_cast<float>(pct) / 100.0f;
+            st.hasPlaybackSpeed = true;
+        }
+    }
+
+    if (stoppedFlag != 0) {
+        st.demoPaused = true;
         return st;
     }
 
@@ -988,6 +1027,143 @@ bool GameReader::SetDemoFollowPlayer(int32_t playerID, bool keepFreeCam) {
     if (writeMode) {
         return safemem::SafeWrite<int32_t>(st.replayCamPtr + offsets::kReplayCamMode, nextMode);
     }
+    return true;
+}
+
+static uintptr_t ResolvePlaybackSpeedAddr(uintptr_t bf2142Base) {
+    if (bf2142Base == 0) {
+        return 0;
+    }
+    // Verified BF2142.exe v1.51:
+    // TimeManager* = [BF2142.exe + 0x67D060] (0x00A7D060)
+    // TimeManager + 0x08 = int32_t simulationRate percent (default 100 = 0x64 = 1.00x).
+    // Used by Game::setSimulationRate (0x004B3B90), Game::getSimulationRate (0x004B3360),
+    // and TimeManager::update (0x0065C150: scaledTicks = deltaTicks * simRatePct / 100).
+    uintptr_t timeMgr = 0;
+    if (!safemem::SafeRead<uintptr_t>(bf2142Base + offsets::kTimeManagerStatic, timeMgr) ||
+        !safemem::IsReadableRange(timeMgr, 0x24)) {
+        return 0;
+    }
+    return timeMgr + offsets::kTimeMgrSimRatePct;
+}
+
+static uintptr_t ResolveDemoControlInterface(uintptr_t bf2142Base) {
+    if (bf2142Base == 0) {
+        return 0;
+    }
+    // Verified BF2142.exe v1.51 (0x00402EA0):
+    // Game* = [0x00A1B5D8]; Game->vt[0x0C](*(uint32_t*)0x00918C34) -> IDemoControl*
+    uintptr_t gamePtr = 0;
+    uint32_t iid = 0;
+    uintptr_t vt = 0;
+    uintptr_t fnQI = 0;
+    if (!safemem::SafeRead<uintptr_t>(bf2142Base + offsets::kGameStatic, gamePtr) ||
+        !safemem::IsReadableRange(gamePtr, 0x10) ||
+        !safemem::SafeRead<uint32_t>(bf2142Base + offsets::kDemoControlIidAddr, iid) || iid == 0 ||
+        !safemem::SafeRead<uintptr_t>(gamePtr, vt) ||
+        !safemem::SafeRead<uintptr_t>(vt + 0x0C, fnQI) ||
+        !safemem::IsExecutableAddr(fnQI)) {
+        return 0;
+    }
+    using FnQueryIface = uintptr_t(__thiscall*)(void*, uint32_t);
+    const uintptr_t ctrl = reinterpret_cast<FnQueryIface>(fnQI)(reinterpret_cast<void*>(gamePtr), iid);
+    return safemem::IsReadableRange(ctrl, 0x10) ? ctrl : 0;
+}
+
+bool GameReader::ReadDemoPlaybackSpeed(float& outSpeed) const {
+    const uintptr_t addr = ResolvePlaybackSpeedAddr(bf2142Base_);
+    if (addr == 0) {
+        return false;
+    }
+    int32_t pct = 100;
+    if (!safemem::SafeRead<int32_t>(addr, pct) || pct < 1 || pct > 1000) {
+        return false;
+    }
+    outSpeed = static_cast<float>(pct) / 100.0f;
+    return true;
+}
+
+bool GameReader::SetDemoPlaybackSpeed(float speed) {
+    if (!std::isfinite(speed)) {
+        return false;
+    }
+    DemoState st = ReadDemoState();
+    if (!st.demoActive && !st.demoPaused) {
+        return false;
+    }
+    const uintptr_t addr = ResolvePlaybackSpeedAddr(bf2142Base_);
+    if (addr == 0 || !safemem::IsWritableRange(addr, sizeof(int32_t))) {
+        return false;
+    }
+
+    const float clamped = math3d::ClampF32(speed, 0.05f, 10.0f);
+    const int32_t desiredPct = std::clamp(static_cast<int32_t>(std::lround(clamped * 100.0f)), 5, 1000);
+
+    int32_t beforePct = 0;
+    const bool hadBefore = safemem::SafeRead<int32_t>(addr, beforePct);
+    const bool wrote = safemem::SafeWrite<int32_t>(addr, desiredPct);
+    int32_t afterPct = 0;
+    const bool readBack = wrote && safemem::SafeRead<int32_t>(addr, afterPct);
+    const bool verified = readBack && (afterPct == desiredPct);
+
+#ifndef DEMO_ONLY_BUILD
+    lastSpeedWrite_.addr = addr;
+    lastSpeedWrite_.beforePct = hadBefore ? beforePct : -1;
+    lastSpeedWrite_.requestedPct = desiredPct;
+    lastSpeedWrite_.afterPct = readBack ? afterPct : -1;
+    lastSpeedWrite_.attempted = true;
+    lastSpeedWrite_.verified = verified;
+#else
+    (void)hadBefore;
+#endif
+
+    if (verified) {
+        playbackSpeedModified_ = true;
+        return true;
+    }
+    return false;
+}
+
+void GameReader::RestoreDemoPlaybackSpeed() {
+    if (!playbackSpeedModified_) {
+        return;
+    }
+    const uintptr_t addr = ResolvePlaybackSpeedAddr(bf2142Base_);
+    if (addr != 0 && safemem::IsWritableRange(addr, sizeof(int32_t))) {
+        safemem::SafeWrite<int32_t>(addr, 100);
+    }
+    playbackSpeedModified_ = false;
+}
+
+bool GameReader::RestartDemoPlayback() {
+    const uintptr_t ctrl = ResolveDemoControlInterface(bf2142Base_);
+    if (ctrl == 0) {
+        return false;
+    }
+    uintptr_t vt = 0, fnRestart = 0;
+    if (!safemem::SafeRead<uintptr_t>(ctrl, vt) ||
+        !safemem::SafeRead<uintptr_t>(vt + offsets::kVtDemoCtrlRestart, fnRestart) ||
+        !safemem::IsExecutableAddr(fnRestart)) {
+        return false;
+    }
+    using FnVoid0 = void(__thiscall*)(void*);
+    reinterpret_cast<FnVoid0>(fnRestart)(reinterpret_cast<void*>(ctrl));
+    return true;
+}
+
+bool GameReader::ToggleDemoPause() {
+    const uintptr_t ctrl = ResolveDemoControlInterface(bf2142Base_);
+    if (ctrl == 0) {
+        return false;
+    }
+    uintptr_t vt = 0, fnToggle = 0;
+    if (!safemem::SafeRead<uintptr_t>(ctrl, vt) ||
+        !safemem::SafeRead<uintptr_t>(vt + offsets::kVtDemoCtrlTogglePse, fnToggle) ||
+        !safemem::IsExecutableAddr(fnToggle)) {
+        return false;
+    }
+    using FnVoid0 = void(__thiscall*)(void*);
+    reinterpret_cast<FnVoid0>(fnToggle)(reinterpret_cast<void*>(ctrl));
     return true;
 }
 

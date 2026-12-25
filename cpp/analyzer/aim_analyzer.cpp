@@ -241,7 +241,7 @@ void AimAnalyzer::Reset(int32_t targetID, const std::string& targetName, const c
     lastSnapEnemyID_ = -1;
 
     ClearLockState();
-    ClearKillTracking(true);
+    ClearKillTracking(false);
 
     telemetrySamples_.clear();
     telemetryEvents_.clear();
@@ -617,40 +617,54 @@ void AimAnalyzer::FinalizeLock(std::chrono::steady_clock::time_point /*now*/, co
     ClearLockState();
 }
 
-void AimAnalyzer::ClearKillTracking(bool clearFeed) {
-    hasPrevTargetKills_ = false;
-    prevTargetKills_ = 0;
-    killTrackTargetID_ = -1;
-    prevEnemyStates_.clear();
-    recentDeaths_.clear();
+void AimAnalyzer::ClearKillTracking(bool clearGlobalAndFeed) {
     recentAimed_.clear();
-    pendingKills_.clear();
-    if (clearFeed) {
+    if (clearGlobalAndFeed) {
+        hasSeededGlobalKills_ = false;
+        killTrackTargetID_ = -1;
+        prevPlayerStates_.clear();
+        recentDeaths_.clear();
+        pendingKills_.clear();
         killFeed_.clear();
     }
 }
 
 void AimAnalyzer::RecordKill(
     std::chrono::steady_clock::time_point now,
+    int32_t killerID,
+    uint32_t killerTeam,
     const std::string& killerName,
     const std::string& victimName,
     int32_t victimID,
+    uint32_t victimTeam,
     float distance,
     float aimAngle,
     bool inferredFromAim,
+    bool isTargetKiller,
+    bool involvesTarget,
     raycast::VisResult vis) {
     KillFeedEntry entry{};
     entry.time = now;
+    entry.killerID = killerID;
+    entry.killerTeam = killerTeam;
     entry.killerName = killerName;
     entry.victimName = victimName;
     entry.victimID = victimID;
+    entry.victimTeam = victimTeam;
     entry.distance = distance;
     entry.aimAngle = aimAngle;
     entry.inferredFromAim = inferredFromAim;
+    entry.involvesTarget = involvesTarget;
     killFeed_.push_back(entry);
-    if (killFeed_.size() > 6) {
+    if (killFeed_.size() > 8) {
         killFeed_.erase(killFeed_.begin());
     }
+
+    // Keep aim_log.txt, telemetry kill markers, and TrackedKillCount focused on the watched target
+    if (!isTargetKiller) {
+        return;
+    }
+
     ++trackedKillCount_;
     if (telemetryEnabled_) {
         telemetryEvents_.push_back({now, TelemetryEventType::Kill, distance});
@@ -683,76 +697,93 @@ void AimAnalyzer::TrackKills(
     float closestDist) {
     const auto now = std::chrono::steady_clock::now();
 
-    // Prune expired visible kill-feed entries (> 6.5s)
+    // Prune expired visible kill-feed entries (> 10.5s; UI displays for 10.0s with 2.0s fade-out)
     killFeed_.erase(
         std::remove_if(killFeed_.begin(), killFeed_.end(), [&](const KillFeedEntry& e) {
-            return std::chrono::duration<float>(now - e.time).count() > 6.5f;
+            return std::chrono::duration<float>(now - e.time).count() > 10.5f;
         }),
         killFeed_.end());
 
-    if (!targetPlayer) {
+    if (allPlayers.empty()) {
         return;
     }
-    currentZoomFactor_ = targetPlayer->zoomFactor;
 
-    // If target ID changed without an explicit Reset, re-seed cleanly without emitting false kills
-    if (killTrackTargetID_ != targetPlayer->id) {
-        ClearKillTracking(true);
-        killTrackTargetID_ = targetPlayer->id;
-        prevTargetKills_ = targetPlayer->kills;
-        hasPrevTargetKills_ = true;
-        for (const auto& p : allPlayers) {
-            if (p.id == targetPlayer->id) continue;
-            if (targetPlayer->team != 0 && p.team == targetPlayer->team) continue;
-            PlayerDeathSnap snap{};
-            snap.isAlive = p.isAlive;
-            snap.deaths = p.deaths;
-            if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                snap.lastPos = EnemyTrackPos(p);
-                snap.hasLastPos = true;
-            }
-            prevEnemyStates_[p.id] = snap;
+    const int32_t watchedID = targetPlayer ? targetPlayer->id : -1;
+    if (targetPlayer) {
+        currentZoomFactor_ = targetPlayer->zoomFactor;
+    }
+    if (watchedID != killTrackTargetID_) {
+        recentAimed_.clear();
+        killTrackTargetID_ = watchedID;
+    }
+
+    auto makeStateSnap = [](const game::PlayerInfo& p) {
+        PlayerKillState st{};
+        st.isAlive = p.isAlive;
+        st.kills = p.kills;
+        st.deaths = p.deaths;
+        st.team = p.team;
+        st.name = p.name.empty() ? ("ID " + std::to_string(p.id)) : p.name;
+        if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
+            st.lastPos = EnemyHeadPos(p);
+            st.hasLastPos = true;
+            st.soldierPtr = p.soldierPtr;
+            st.controlledPtr = p.controlledPtr;
         }
+        if (p.hasPose && math3d::IsValidVec3(p.lookDir)) {
+            st.lastLookDir = p.lookDir;
+            st.hasLastLookDir = true;
+        } else if (p.hasBodyForward && math3d::IsValidVec3(p.bodyForward)) {
+            st.lastLookDir = p.bodyForward;
+            st.hasLastLookDir = true;
+        }
+        return st;
+    };
+
+    // First-frame seed: record baseline without emitting false kills
+    if (!hasSeededGlobalKills_) {
+        prevPlayerStates_.clear();
+        for (const auto& p : allPlayers) {
+            prevPlayerStates_[p.id] = makeStateSnap(p);
+        }
+        hasSeededGlobalKills_ = true;
         return;
     }
 
-    // Detect demo restart / rewind (large negative jump < -3) or forward jump (> 5 kills in one frame).
-    // Small negative deltas (-1..-3) happen normally in BF2142 when a downed enemy is revived:
-    // just update the baseline without wiping recent death/aim history.
-    if (hasPrevTargetKills_) {
-        const int32_t kDelta = targetPlayer->kills - prevTargetKills_;
+    // Detect demo restart / rewind across all players (large negative jump < -3, > 5 in 1 frame,
+    // or >= 3 players simultaneously dropping kills).
+    int negDropPlayers = 0;
+    bool massJump = false;
+    for (const auto& p : allPlayers) {
+        auto it = prevPlayerStates_.find(p.id);
+        if (it == prevPlayerStates_.end()) continue;
+        const int32_t kDelta = p.kills - it->second.kills;
         if (kDelta < -3 || kDelta > 5) {
-            ClearKillTracking(true);
-            killTrackTargetID_ = targetPlayer->id;
-            prevTargetKills_ = targetPlayer->kills;
-            hasPrevTargetKills_ = true;
-            for (const auto& p : allPlayers) {
-                if (p.id == targetPlayer->id) continue;
-                if (targetPlayer->team != 0 && p.team == targetPlayer->team) continue;
-                PlayerDeathSnap snap{};
-                snap.isAlive = p.isAlive;
-                snap.deaths = p.deaths;
-                if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                    snap.lastPos = EnemyTrackPos(p);
-                    snap.hasLastPos = true;
-                }
-                prevEnemyStates_[p.id] = snap;
-            }
-            return;
+            massJump = true;
+            break;
         }
         if (kDelta < 0) {
-            prevTargetKills_ = targetPlayer->kills;
+            ++negDropPlayers;
         }
     }
+    if (massJump || negDropPlayers >= 3) {
+        ClearKillTracking(true);
+        killTrackTargetID_ = watchedID;
+        for (const auto& p : allPlayers) {
+            prevPlayerStates_[p.id] = makeStateSnap(p);
+        }
+        hasSeededGlobalKills_ = true;
+        return;
+    }
 
-    // 0. Maintain rolling 2.5s history of closely-aimed enemies (minAngle <= 6.0 deg)
+    // 0. Maintain rolling 2.5s history of watched target's closely-aimed enemies (minAngle <= 6.0 deg)
     recentAimed_.erase(
         std::remove_if(recentAimed_.begin(), recentAimed_.end(), [&](const RecentAimedEnemy& ra) {
             return std::chrono::duration<float>(now - ra.time).count() > 2.5f;
         }),
         recentAimed_.end());
 
-    if (closestEnemy && minAngle <= 6.0f && closestDist >= 0.5f && closestDist <= 250.0f) {
+    if (targetPlayer && closestEnemy && minAngle <= 6.0f && closestDist >= 0.5f && closestDist <= 250.0f) {
         const std::string eName = closestEnemy->name.empty()
                                       ? ("ID " + std::to_string(closestEnemy->id))
                                       : closestEnemy->name;
@@ -761,6 +792,7 @@ void AimAnalyzer::TrackKills(
         for (auto& ra : recentAimed_) {
             if (ra.enemyID == closestEnemy->id) {
                 ra.time = now;
+                ra.enemyTeam = closestEnemy->team;
                 ra.enemyName = eName;
                 ra.distance = closestDist;
                 ra.angle = std::min(ra.angle, minAngle);
@@ -776,6 +808,7 @@ void AimAnalyzer::TrackKills(
             RecentAimedEnemy ra{};
             ra.time = now;
             ra.enemyID = closestEnemy->id;
+            ra.enemyTeam = closestEnemy->team;
             ra.enemyName = eName;
             ra.distance = closestDist;
             ra.angle = minAngle;
@@ -787,96 +820,125 @@ void AimAnalyzer::TrackKills(
         }
     }
 
-    const math3d::Vec3 targetOrigin = targetPlayer->hasPose
-                                          ? targetPlayer->eyePos
-                                          : (targetPlayer->hasWorldPos ? targetPlayer->worldPos : math3d::Vec3{});
-    const bool hasTargetOrigin = targetPlayer->hasPose || targetPlayer->hasWorldPos;
-
-    // 1. Detect enemy deaths (isAlive true -> false, deaths increment, or enemy vanishing from list)
+    // 1. Track deaths AND kill increments across ALL players on the server
     std::unordered_map<int32_t, bool> seenThisFrame;
     seenThisFrame.reserve(allPlayers.size());
     for (const auto& p : allPlayers) {
-        if (p.id == targetPlayer->id) continue;
-        if (targetPlayer->team != 0 && p.team == targetPlayer->team) continue;
         seenThisFrame[p.id] = true;
+        auto it = prevPlayerStates_.find(p.id);
+        if (it == prevPlayerStates_.end()) {
+            prevPlayerStates_[p.id] = makeStateSnap(p);
+            continue;
+        }
 
-        auto it = prevEnemyStates_.find(p.id);
-        if (it != prevEnemyStates_.end()) {
-            const PlayerDeathSnap& prev = it->second;
-            const bool aliveDrop = (prev.isAlive && !p.isAlive);
-            const bool deathsInc = (p.deaths > prev.deaths && (p.deaths - prev.deaths) <= 2);
-            if (aliveDrop || deathsInc) {
-                bool alreadyRecorded = false;
-                for (const auto& rd : recentDeaths_) {
-                    if (rd.victimID == p.id && std::chrono::duration<float>(now - rd.time).count() < 1.2f) {
-                        alreadyRecorded = true;
-                        break;
-                    }
-                }
-                if (!alreadyRecorded) {
-                    RecentEnemyDeath rd{};
-                    rd.time = now;
-                    rd.victimID = p.id;
-                    rd.victimName = p.name.empty() ? ("ID " + std::to_string(p.id)) : p.name;
+        PlayerKillState& prev = it->second;
+        const std::string pName = p.name.empty()
+                                      ? (prev.name.empty() ? ("ID " + std::to_string(p.id)) : prev.name)
+                                      : p.name;
 
-                    math3d::Vec3 vPos{};
-                    bool hasVPos = false;
-                    if (p.hasWorldPos || p.hasPose) {
-                        vPos = EnemyHeadPos(p);
-                        hasVPos = true;
-                    } else if (prev.hasLastPos) {
-                        vPos = prev.lastPos;
-                        hasVPos = true;
-                    }
-                    rd.victimPos = vPos;
-                    rd.hasVictimPos = hasVPos;
-                    rd.victimSoldierPtr = (p.soldierPtr != 0) ? p.soldierPtr : prev.soldierPtr;
-                    rd.victimControlledPtr = (p.controlledPtr != 0) ? p.controlledPtr : prev.controlledPtr;
-
-                    if (hasTargetOrigin && hasVPos) {
-                        rd.distance = math3d::Vec3Dist(targetOrigin, vPos);
-                    }
-                    if (closestEnemy && closestEnemy->id == p.id) {
-                        rd.aimAngle = minAngle;
-                        if (rd.distance <= 0.1f && closestDist > 0.1f) {
-                            rd.distance = closestDist;
-                        }
-                    } else if (targetPlayer->hasPose && hasVPos) {
-                        const math3d::Vec3 toV{
-                            vPos.x - targetPlayer->eyePos.x,
-                            vPos.y - targetPlayer->eyePos.y,
-                            vPos.z - targetPlayer->eyePos.z
-                        };
-                        rd.aimAngle = math3d::AngleBetweenDeg(targetPlayer->lookDir, toV);
-                    }
-                    recentDeaths_.push_back(rd);
+        // 1a. Death detection (isAlive true -> false or deaths increment)
+        const bool aliveDrop = (prev.isAlive && !p.isAlive);
+        const bool deathsInc = (p.deaths > prev.deaths && (p.deaths - prev.deaths) <= 2);
+        if (aliveDrop || deathsInc) {
+            bool alreadyRecorded = false;
+            for (const auto& rd : recentDeaths_) {
+                if (rd.victimID == p.id && std::chrono::duration<float>(now - rd.time).count() < 1.2f) {
+                    alreadyRecorded = true;
+                    break;
                 }
             }
+            if (!alreadyRecorded) {
+                RecentPlayerDeath rd{};
+                rd.time = now;
+                rd.victimID = p.id;
+                rd.victimTeam = p.team;
+                rd.victimName = pName;
+                if (p.hasWorldPos || p.hasPose) {
+                    rd.victimPos = EnemyHeadPos(p);
+                    rd.hasVictimPos = true;
+                } else if (prev.hasLastPos) {
+                    rd.victimPos = prev.lastPos;
+                    rd.hasVictimPos = true;
+                }
+                rd.victimSoldierPtr = (p.soldierPtr != 0) ? p.soldierPtr : prev.soldierPtr;
+                rd.victimControlledPtr = (p.controlledPtr != 0) ? p.controlledPtr : prev.controlledPtr;
+                recentDeaths_.push_back(std::move(rd));
+            }
+        }
 
-            it->second.isAlive = p.isAlive;
-            it->second.deaths = p.deaths;
-            if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                it->second.lastPos = EnemyHeadPos(p);
-                it->second.hasLastPos = true;
-                it->second.soldierPtr = p.soldierPtr;
-                it->second.controlledPtr = p.controlledPtr;
+        // 1b. Kill increment detection for ANY player
+        const int32_t kDelta = p.kills - prev.kills;
+        if (kDelta > 0 && kDelta <= 5) {
+            const bool isTargetKiller = (watchedID >= 0 && p.id == watchedID);
+            math3d::Vec3 kOrigin{};
+            bool hasKOrigin = false;
+            if (p.hasPose) {
+                kOrigin = p.eyePos;
+                hasKOrigin = true;
+            } else if (p.hasWorldPos) {
+                kOrigin = EnemyHeadPos(p);
+                hasKOrigin = true;
+            } else if (prev.hasLastPos) {
+                kOrigin = prev.lastPos;
+                hasKOrigin = true;
             }
-        } else {
-            PlayerDeathSnap snap{};
-            snap.isAlive = p.isAlive;
-            snap.deaths = p.deaths;
-            if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
-                snap.lastPos = EnemyHeadPos(p);
-                snap.hasLastPos = true;
-                snap.soldierPtr = p.soldierPtr;
-                snap.controlledPtr = p.controlledPtr;
+            math3d::Vec3 kLook{};
+            bool hasKLook = false;
+            if (p.hasPose && math3d::IsValidVec3(p.lookDir)) {
+                kLook = p.lookDir;
+                hasKLook = true;
+            } else if (p.hasBodyForward && math3d::IsValidVec3(p.bodyForward)) {
+                kLook = p.bodyForward;
+                hasKLook = true;
+            } else if (prev.hasLastLookDir) {
+                kLook = prev.lastLookDir;
+                hasKLook = true;
             }
-            prevEnemyStates_[p.id] = snap;
+
+            for (int32_t k = 0; k < kDelta; ++k) {
+                PendingKill pk{};
+                pk.time = now;
+                pk.killerID = p.id;
+                pk.killerTeam = p.team;
+                pk.killerName = pName;
+                pk.isTargetKiller = isTargetKiller;
+                pk.killerEye = kOrigin;
+                pk.hasKillerEye = hasKOrigin;
+                pk.killerLookDir = kLook;
+                pk.hasKillerLookDir = hasKLook;
+                pk.killerSoldierPtr = (p.soldierPtr != 0) ? p.soldierPtr : prev.soldierPtr;
+                pk.killerControlledPtr = (p.controlledPtr != 0) ? p.controlledPtr : prev.controlledPtr;
+                if (isTargetKiller && closestEnemy) {
+                    pk.hintVictimID = closestEnemy->id;
+                    pk.hintAngle = minAngle;
+                }
+                pendingKills_.push_back(std::move(pk));
+            }
+        }
+
+        // Update stored snapshot (small negative kDelta from revives updates baseline silently)
+        prev.isAlive = p.isAlive;
+        prev.kills = p.kills;
+        prev.deaths = p.deaths;
+        prev.team = p.team;
+        prev.name = pName;
+        if (p.isAlive && (p.hasWorldPos || p.hasPose)) {
+            prev.lastPos = EnemyHeadPos(p);
+            prev.hasLastPos = true;
+            prev.soldierPtr = p.soldierPtr;
+            prev.controlledPtr = p.controlledPtr;
+        }
+        if (p.hasPose && math3d::IsValidVec3(p.lookDir)) {
+            prev.lastLookDir = p.lookDir;
+            prev.hasLastLookDir = true;
+        } else if (p.hasBodyForward && math3d::IsValidVec3(p.bodyForward)) {
+            prev.lastLookDir = p.bodyForward;
+            prev.hasLastLookDir = true;
         }
     }
 
-    // Also catch enemies who were alive and disappeared from allPlayers this frame
-    for (auto& kv : prevEnemyStates_) {
+    // Catch alive players who vanished from allPlayers this frame
+    for (auto& kv : prevPlayerStates_) {
         if (kv.second.isAlive && seenThisFrame.find(kv.first) == seenThisFrame.end()) {
             kv.second.isAlive = false;
             bool alreadyRecorded = false;
@@ -887,103 +949,98 @@ void AimAnalyzer::TrackKills(
                 }
             }
             if (!alreadyRecorded) {
-                RecentEnemyDeath rd{};
+                RecentPlayerDeath rd{};
                 rd.time = now;
                 rd.victimID = kv.first;
-                rd.victimName = "ID " + std::to_string(kv.first);
-                for (const auto& ra : recentAimed_) {
-                    if (ra.enemyID == kv.first) {
-                        rd.victimName = ra.enemyName;
-                        rd.aimAngle = ra.angle;
-                        rd.distance = ra.distance;
-                        break;
-                    }
-                }
-                if (rd.distance <= 0.1f && hasTargetOrigin && kv.second.hasLastPos) {
-                    rd.distance = math3d::Vec3Dist(targetOrigin, kv.second.lastPos);
-                }
+                rd.victimTeam = kv.second.team;
+                rd.victimName = kv.second.name.empty() ? ("ID " + std::to_string(kv.first)) : kv.second.name;
                 rd.victimPos = kv.second.lastPos;
                 rd.hasVictimPos = kv.second.hasLastPos;
                 rd.victimSoldierPtr = kv.second.soldierPtr;
                 rd.victimControlledPtr = kv.second.controlledPtr;
-                recentDeaths_.push_back(rd);
+                recentDeaths_.push_back(std::move(rd));
             }
         }
     }
 
-    // 2. Detect targetPlayer kills increment
-    if (!hasPrevTargetKills_) {
-        prevTargetKills_ = targetPlayer->kills;
-        hasPrevTargetKills_ = true;
-    } else if (targetPlayer->kills > prevTargetKills_) {
-        const int32_t delta = targetPlayer->kills - prevTargetKills_;
-        prevTargetKills_ = targetPlayer->kills;
-        const std::string killerName = targetPlayer->name.empty()
-                                           ? ("ID " + std::to_string(targetPlayer->id))
-                                           : targetPlayer->name;
-        for (int32_t k = 0; k < delta; ++k) {
-            PendingKill pk{};
-            pk.time = now;
-            pk.killerID = targetPlayer->id;
-            pk.killerName = killerName;
-            pk.killerEye = targetOrigin;
-            pk.hasKillerEye = hasTargetOrigin;
-            pk.killerSoldierPtr = targetPlayer->soldierPtr;
-            pk.killerControlledPtr = targetPlayer->controlledPtr;
-            if (closestEnemy) {
-                pk.hintVictimID = closestEnemy->id;
-                pk.hintAngle = minAngle;
-            }
-            pendingKills_.push_back(pk);
-        }
-    }
-
-    // 3. Prune stale recent enemy deaths (> 1.6s)
+    // 2. Prune stale recent deaths (> 1.6s)
     recentDeaths_.erase(
-        std::remove_if(recentDeaths_.begin(), recentDeaths_.end(), [&](const RecentEnemyDeath& rd) {
+        std::remove_if(recentDeaths_.begin(), recentDeaths_.end(), [&](const RecentPlayerDeath& rd) {
             return rd.matched || std::chrono::duration<float>(now - rd.time).count() > 1.6f;
         }),
         recentDeaths_.end());
 
-    // 4. Match pending kills against recent enemy deaths within 1.5s window.
-    //    If no explicit death arrives within 0.65s (common in BF2142 revivable man-down state),
-    //    fall back to the most recent closely-aimed enemy (<= 6 deg within 2.5s).
+    // 3. Match pending kills (for ANY player) against recent deaths within 1.5s window.
     for (auto it = pendingKills_.begin(); it != pendingKills_.end();) {
         const float age = std::chrono::duration<float>(now - it->time).count();
 
         int bestIdx = -1;
         float bestScore = 1e9f;
+        float bestDist = 0.0f;
+        float bestAngle = 999.0f;
+
         for (size_t i = 0; i < recentDeaths_.size(); ++i) {
             const auto& rd = recentDeaths_[i];
-            if (rd.matched) continue;
+            if (rd.matched || rd.victimID == it->killerID) continue;
             const float dt = std::fabs(std::chrono::duration<float>(rd.time - it->time).count());
             if (dt > 1.5f) continue;
 
-            float score = rd.aimAngle;
-            if (it->hintVictimID >= 0 && rd.victimID == it->hintVictimID && it->hintAngle < 15.0f) {
-                score -= 2.0f;
+            // Strongly prefer opposing team (teamkills only if no enemy death fits)
+            const bool sameTeam = (it->killerTeam != 0 && rd.victimTeam != 0 && it->killerTeam == rd.victimTeam);
+            float dist = 0.0f;
+            float ang = 999.0f;
+            if (it->hasKillerEye && rd.hasVictimPos) {
+                dist = math3d::Vec3Dist(it->killerEye, rd.victimPos);
+                if (it->hasKillerLookDir && dist > 0.2f) {
+                    const math3d::Vec3 toV{
+                        rd.victimPos.x - it->killerEye.x,
+                        rd.victimPos.y - it->killerEye.y,
+                        rd.victimPos.z - it->killerEye.z
+                    };
+                    ang = math3d::AngleBetweenDeg(it->killerLookDir, toV);
+                }
             }
-            score += rd.distance * 0.005f;
+
+            float score = 0.0f;
+            if (it->isTargetKiller) {
+                score = (ang < 180.0f ? ang : 90.0f) + dist * 0.005f;
+                if (it->hintVictimID >= 0 && rd.victimID == it->hintVictimID && it->hintAngle < 15.0f) {
+                    score -= 4.0f;
+                }
+            } else if (ang < 180.0f) {
+                score = ang + dist * 0.08f + dt * 5.0f;
+            } else {
+                score = 45.0f + dist * 0.25f + dt * 10.0f;
+            }
+            if (sameTeam) {
+                score += 200.0f;
+            }
+
             if (score < bestScore) {
                 bestScore = score;
                 bestIdx = static_cast<int>(i);
+                bestDist = dist;
+                bestAngle = ang;
             }
         }
 
         if (bestIdx >= 0) {
             auto& matched = recentDeaths_[bestIdx];
             matched.matched = true;
+            const bool involvesTarget = it->isTargetKiller || (watchedID >= 0 && matched.victimID == watchedID);
             raycast::VisResult vis = raycast::VisResult::Unknown;
-            if (it->hasKillerEye && matched.hasVictimPos) {
+            if (it->isTargetKiller && it->hasKillerEye && matched.hasVictimPos) {
                 vis = CheckTargetEnemyLos(it->killerEye, matched.victimPos,
                                           it->killerSoldierPtr, it->killerControlledPtr,
                                           matched.victimSoldierPtr, matched.victimControlledPtr);
             }
-            RecordKill(now, it->killerName, matched.victimName, matched.victimID,
-                       matched.distance, (matched.aimAngle < 180.0f) ? matched.aimAngle : -1.0f, false, vis);
+            RecordKill(now, it->killerID, it->killerTeam, it->killerName,
+                       matched.victimName, matched.victimID, matched.victimTeam,
+                       bestDist, (bestAngle < 180.0f) ? bestAngle : -1.0f,
+                       false, it->isTargetKiller, involvesTarget, vis);
             it = pendingKills_.erase(it);
-        } else if (age >= 0.65f) {
-            // Fallback to most recent closely-aimed enemy within 2.5s
+        } else if (it->isTargetKiller && age >= 0.65f) {
+            // Fallback for watched target: most recent closely-aimed enemy within 2.5s
             int bestAimIdx = -1;
             float bestAimScore = 1e9f;
             for (size_t i = 0; i < recentAimed_.size(); ++i) {
@@ -999,7 +1056,6 @@ void AimAnalyzer::TrackKills(
                     bestAimIdx = static_cast<int>(i);
                 }
             }
-
             if (bestAimIdx >= 0) {
                 const auto& ra = recentAimed_[bestAimIdx];
                 raycast::VisResult vis = raycast::VisResult::Unknown;
@@ -1008,11 +1064,17 @@ void AimAnalyzer::TrackKills(
                                               it->killerSoldierPtr, it->killerControlledPtr,
                                               ra.enemySoldierPtr, ra.enemyControlledPtr);
                 }
-                RecordKill(now, it->killerName, ra.enemyName, ra.enemyID,
-                           ra.distance, ra.angle, true, vis);
+                RecordKill(now, it->killerID, it->killerTeam, it->killerName,
+                           ra.enemyName, ra.enemyID, ra.enemyTeam,
+                           ra.distance, ra.angle, true, true, true, vis);
             } else {
-                RecordKill(now, it->killerName, "Unknown", -1, 0.0f, -1.0f, false, raycast::VisResult::Unknown);
+                RecordKill(now, it->killerID, it->killerTeam, it->killerName,
+                           "Unknown", -1, 0, 0.0f, -1.0f, false, true, true, raycast::VisResult::Unknown);
             }
+            it = pendingKills_.erase(it);
+        } else if (!it->isTargetKiller && age >= 0.85f) {
+            RecordKill(now, it->killerID, it->killerTeam, it->killerName,
+                       "Unknown", -1, 0, 0.0f, -1.0f, false, false, false, raycast::VisResult::Unknown);
             it = pendingKills_.erase(it);
         } else {
             ++it;

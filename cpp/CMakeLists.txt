@@ -78,6 +78,7 @@ set(CORE_SOURCES
 
 set(ANALYZER_SOURCES
     analyzer/aim_analyzer.cpp
+    analyzer/minimap_tex.cpp
     analyzer/overlay_ui.cpp
     analyzer/dllmain.cpp
 )

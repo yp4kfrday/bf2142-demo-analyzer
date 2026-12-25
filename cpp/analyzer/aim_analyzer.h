@@ -15,12 +15,16 @@ namespace aim {
 
 struct KillFeedEntry {
     std::chrono::steady_clock::time_point time{};
+    int32_t killerID = -1;
+    uint32_t killerTeam = 0;
     std::string killerName;
     std::string victimName;
     int32_t victimID = -1;
+    uint32_t victimTeam = 0;
     float distance = 0.0f;
     float aimAngle = -1.0f;
     bool inferredFromAim = false;
+    bool involvesTarget = false;
 };
 
 struct AimTick {
@@ -99,21 +103,25 @@ public:
     const std::vector<TelemetryEvent>& TelemetryEvents() const { return telemetryEvents_; }
 
 private:
-    struct PlayerDeathSnap {
+    struct PlayerKillState {
         bool isAlive = false;
+        int32_t kills = 0;
         int32_t deaths = 0;
+        uint32_t team = 0;
+        std::string name;
         math3d::Vec3 lastPos{};
         bool hasLastPos = false;
+        math3d::Vec3 lastLookDir{};
+        bool hasLastLookDir = false;
         uintptr_t soldierPtr = 0;
         uintptr_t controlledPtr = 0;
     };
 
-    struct RecentEnemyDeath {
+    struct RecentPlayerDeath {
         std::chrono::steady_clock::time_point time{};
         int32_t victimID = -1;
+        uint32_t victimTeam = 0;
         std::string victimName;
-        float distance = 0.0f;
-        float aimAngle = 999.0f;
         bool matched = false;
         math3d::Vec3 victimPos{};
         bool hasVictimPos = false;
@@ -124,11 +132,15 @@ private:
     struct PendingKill {
         std::chrono::steady_clock::time_point time{};
         int32_t killerID = -1;
+        uint32_t killerTeam = 0;
         std::string killerName;
+        bool isTargetKiller = false;
         int32_t hintVictimID = -1;
         float hintAngle = 999.0f;
         math3d::Vec3 killerEye{};
         bool hasKillerEye = false;
+        math3d::Vec3 killerLookDir{};
+        bool hasKillerLookDir = false;
         uintptr_t killerSoldierPtr = 0;
         uintptr_t killerControlledPtr = 0;
     };
@@ -136,6 +148,7 @@ private:
     struct RecentAimedEnemy {
         std::chrono::steady_clock::time_point time{};
         int32_t enemyID = -1;
+        uint32_t enemyTeam = 0;
         std::string enemyName;
         float distance = 0.0f;
         float angle = 999.0f;
@@ -145,7 +158,7 @@ private:
         uintptr_t enemyControlledPtr = 0;
     };
 
-    void ClearKillTracking(bool clearFeed);
+    void ClearKillTracking(bool clearGlobalAndFeed);
     raycast::VisResult CheckTargetEnemyLos(
         const math3d::Vec3& startEye,
         const math3d::Vec3& endPt,
@@ -155,12 +168,17 @@ private:
         uintptr_t enemyControlled) const;
     void RecordKill(
         std::chrono::steady_clock::time_point now,
+        int32_t killerID,
+        uint32_t killerTeam,
         const std::string& killerName,
         const std::string& victimName,
         int32_t victimID,
+        uint32_t victimTeam,
         float distance,
         float aimAngle,
         bool inferredFromAim,
+        bool isTargetKiller,
+        bool involvesTarget,
         raycast::VisResult vis);
     void WriteLog(const char* fmt, ...);
     void ClearLockState();
@@ -220,11 +238,10 @@ private:
     uintptr_t losBf2142Base_ = 0;
     bool losAllowed_ = false;
 
-    bool hasPrevTargetKills_ = false;
-    int32_t prevTargetKills_ = 0;
+    bool hasSeededGlobalKills_ = false;
     int32_t killTrackTargetID_ = -1;
-    std::unordered_map<int32_t, PlayerDeathSnap> prevEnemyStates_;
-    std::vector<RecentEnemyDeath> recentDeaths_;
+    std::unordered_map<int32_t, PlayerKillState> prevPlayerStates_;
+    std::vector<RecentPlayerDeath> recentDeaths_;
     std::vector<RecentAimedEnemy> recentAimed_;
     std::vector<PendingKill> pendingKills_;
     std::vector<KillFeedEntry> killFeed_;

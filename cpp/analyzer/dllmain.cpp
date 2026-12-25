@@ -1,6 +1,7 @@
 #include "aim_analyzer.h"
 #include "game_state.h"
 #include "math3d.h"
+#include "minimap_tex.h"
 #include "overlay_ui.h"
 #include "raycast.h"
 #include "safe_mem.h"
@@ -27,6 +28,76 @@ using FnReset = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 using FnCamSetFov = void(__thiscall*)(void*, float);
 using FnCamGetMat = const void*(__thiscall*)(void*);
 using FnRendSetCam = uint8_t(__thiscall*)(void*, void*);
+using FnSetCursorPos = BOOL(WINAPI*)(int, int);
+using FnDIGetDeviceState = HRESULT(WINAPI*)(void*, DWORD, LPVOID);
+using FnDIGetDeviceData = HRESULT(WINAPI*)(void*, DWORD, void*, LPDWORD, DWORD);
+using FnDirectInput8Create = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, void*);
+
+// Minimal DirectInput8 COM definitions (32-bit x86, zero dinput8.lib link dependency)
+struct DIDEVCAPS_MIN {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwDevType;
+    DWORD dwAxes;
+    DWORD dwButtons;
+    DWORD dwPOVs;
+    DWORD dwFFSamplePeriod;
+    DWORD dwFFMinTimeResolution;
+    DWORD dwFirmwareRevision;
+    DWORD dwHardwareRevision;
+    DWORD dwFFDriverVersion;
+};
+
+constexpr GUID kIidDirectInput8A = {0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID kGuidSysMouse     = {0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr GUID kGuidSysKeyboard  = {0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr DWORD kDi8DevTypeMouse    = 0x12;
+constexpr DWORD kDi8DevTypeKeyboard = 0x13;
+constexpr DWORD kDimofsX       = 0;
+constexpr DWORD kDimofsY       = 4;
+constexpr DWORD kDimofsZ       = 8;
+constexpr DWORD kDimofsButton1 = 13; // RMB in DIMOUSESTATE / DIMOUSESTATE2
+constexpr DWORD kDikEscape = 0x01;
+constexpr DWORD kDikTab    = 0x0F;
+constexpr DWORD kDikReturn = 0x1C;
+constexpr DWORD kDikSpace  = 0x39;
+constexpr DWORD kDikUp     = 0xC8;
+constexpr DWORD kDikDown   = 0xD0;
+
+enum class DiDevKind : uint8_t {
+    Unknown = 0,
+    Mouse = 1,
+    Keyboard = 2,
+    Other = 3
+};
+
+struct DiDevCacheSlot {
+    std::atomic<uintptr_t> dev{0};
+    std::atomic<uint8_t> kind{0};
+};
+DiDevCacheSlot g_diDevCache[16] = {};
+
+FnSetCursorPos g_origSetCursorPos = nullptr;
+void* g_targetSetCursorPos = nullptr;
+
+FnDIGetDeviceState g_origDIGetDeviceState = nullptr;
+FnDIGetDeviceData g_origDIGetDeviceData = nullptr;
+void* g_targetDIGetDeviceState = nullptr;
+void* g_targetDIGetDeviceData = nullptr;
+
+FnDIGetDeviceState g_origDIGetDeviceStateKb = nullptr;
+FnDIGetDeviceData g_origDIGetDeviceDataKb = nullptr;
+void* g_targetDIGetDeviceStateKb = nullptr;
+void* g_targetDIGetDeviceDataKb = nullptr;
+
+std::atomic<bool> g_suppressGameMouse{false};
+std::atomic<bool> g_suppressGameSpace{false};
+std::atomic<bool> g_suppressPovMouse{false};
+bool g_bottomBarActive = false;
+
+inline bool IsQWheelHeld() {
+    return (GetAsyncKeyState('Q') & 0x8000) != 0;
+}
 
 HMODULE g_hModule = nullptr;
 HWND g_gameHwnd = nullptr;
@@ -85,11 +156,19 @@ bool g_imguiInitialized = false;
 game::GameReader g_reader;
 aim::AimAnalyzer g_analyzer;
 ui::OverlaySettings g_cfg;
+ui::MinimapTextureManager g_minimapTex;
+
+inline bool IsInteractiveUIOpen() {
+#ifdef DEMO_ONLY_BUILD
+    return g_cfg.scoreboardOpen || g_cfg.showMenu || g_bottomBarActive;
+#else
+    return g_cfg.scoreboardOpen || g_cfg.showMenu || g_cfg.diagOpen || g_bottomBarActive;
+#endif
+}
 
 int32_t g_lastDemoFollowID = -1;
 bool g_hasLastDemoFollow = false;
 
-std::atomic<bool> g_win32MouseBtnSeen{false};
 bool g_wasInteractiveUI = false;
 bool g_polledLmbDown = false;
 bool g_polledRmbDown = false;
@@ -193,167 +272,474 @@ bool QueryD3D9DeviceVTable(void** outVTable, size_t count) {
     return ok;
 }
 
+DiDevKind ClassifyDiDevice(void* dev) {
+    if (!dev) {
+        return DiDevKind::Other;
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(dev);
+    for (auto& slot : g_diDevCache) {
+        const uintptr_t cur = slot.dev.load(std::memory_order_acquire);
+        if (cur == addr) {
+            return static_cast<DiDevKind>(slot.kind.load(std::memory_order_relaxed));
+        }
+    }
+
+    DiDevKind kind = DiDevKind::Other;
+    uintptr_t vt = 0;
+    uintptr_t fnGetCaps = 0;
+    if (safemem::SafeRead<uintptr_t>(addr, vt) &&
+        safemem::SafeRead<uintptr_t>(vt + 3 * sizeof(void*), fnGetCaps) &&
+        safemem::IsExecutableAddr(fnGetCaps)) {
+        using FnGetCaps = HRESULT(WINAPI*)(void*, DIDEVCAPS_MIN*);
+        DIDEVCAPS_MIN caps{};
+        caps.dwSize = sizeof(DIDEVCAPS_MIN);
+        if (SUCCEEDED(reinterpret_cast<FnGetCaps>(fnGetCaps)(dev, &caps))) {
+            const DWORD baseType = caps.dwDevType & 0xFFu;
+            if (baseType == kDi8DevTypeMouse) {
+                kind = DiDevKind::Mouse;
+            } else if (baseType == kDi8DevTypeKeyboard) {
+                kind = DiDevKind::Keyboard;
+            }
+        }
+    }
+
+    for (auto& slot : g_diDevCache) {
+        uintptr_t expected = 0;
+        if (slot.dev.compare_exchange_strong(expected, addr, std::memory_order_acq_rel)) {
+            slot.kind.store(static_cast<uint8_t>(kind), std::memory_order_release);
+            break;
+        }
+    }
+    return kind;
+}
+
+bool ShouldBlockDiKey(DWORD dik) {
+    if (dik == kDikSpace && g_suppressGameSpace.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    if (g_suppressGameMouse.load(std::memory_order_relaxed)) {
+        if (dik == kDikEscape || dik == kDikTab || dik == kDikUp || dik == kDikDown || dik == kDikReturn) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FilterDiDeviceState(void* dev, DWORD cbData, LPVOID lpvData) {
+    if (!lpvData || g_requestUnload.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool blockMouse = g_suppressGameMouse.load(std::memory_order_relaxed);
+    const bool blockPovMouse = g_suppressPovMouse.load(std::memory_order_relaxed);
+    const bool blockSpace = g_suppressGameSpace.load(std::memory_order_relaxed);
+    if (!blockMouse && !blockPovMouse && !blockSpace) {
+        return;
+    }
+    const DiDevKind kind = ClassifyDiDevice(dev);
+    if (kind == DiDevKind::Mouse && (cbData == 16 || cbData == 20)) {
+        if (blockMouse) {
+            std::memset(lpvData, 0, cbData);
+        } else if (blockPovMouse) {
+            // While holding 'Q' in POV, allow mouse deltas through for BattleRecorder's native Q speed wheel.
+            if (!IsQWheelHeld()) {
+                std::memset(lpvData, 0, 12); // Zero lX, lY, lZ
+            }
+            static_cast<uint8_t*>(lpvData)[13] = 0; // Always block RMB player-switch in POV
+        }
+    } else if (kind == DiDevKind::Keyboard && cbData == 256) {
+        auto* keys = static_cast<uint8_t*>(lpvData);
+        if (blockSpace) {
+            keys[kDikSpace] = 0;
+        }
+        if (blockMouse) {
+            keys[kDikEscape] = 0;
+            keys[kDikTab] = 0;
+            keys[kDikUp] = 0;
+            keys[kDikDown] = 0;
+            keys[kDikReturn] = 0;
+        }
+    }
+}
+
+void FilterDiDeviceData(void* dev, DWORD cbObjectData, void* rgdod, LPDWORD pdwInOut) {
+    if (!rgdod || !pdwInOut || *pdwInOut == 0 || cbObjectData < 16 ||
+        g_requestUnload.load(std::memory_order_acquire)) {
+        return;
+    }
+    const bool blockMouse = g_suppressGameMouse.load(std::memory_order_relaxed);
+    const bool blockPovMouse = g_suppressPovMouse.load(std::memory_order_relaxed);
+    const bool blockSpace = g_suppressGameSpace.load(std::memory_order_relaxed);
+    if (!blockMouse && !blockPovMouse && !blockSpace) {
+        return;
+    }
+    const DiDevKind kind = ClassifyDiDevice(dev);
+    if (kind == DiDevKind::Mouse) {
+        if (blockMouse) {
+            *pdwInOut = 0;
+            return;
+        }
+        if (blockPovMouse) {
+            const bool qHeld = IsQWheelHeld();
+            auto* base = static_cast<uint8_t*>(rgdod);
+            const DWORD count = *pdwInOut;
+            DWORD writeIdx = 0;
+            for (DWORD i = 0; i < count; ++i) {
+                const uint8_t* src = base + static_cast<size_t>(i) * cbObjectData;
+                DWORD dwOfs = 0;
+                std::memcpy(&dwOfs, src, sizeof(DWORD));
+                const bool isAxis = (dwOfs == kDimofsX || dwOfs == kDimofsY || dwOfs == kDimofsZ);
+                if (dwOfs == kDimofsButton1 || (!qHeld && isAxis)) {
+                    continue;
+                }
+                if (writeIdx != i) {
+                    std::memmove(base + static_cast<size_t>(writeIdx) * cbObjectData, src, cbObjectData);
+                }
+                ++writeIdx;
+            }
+            *pdwInOut = writeIdx;
+        }
+        return;
+    }
+    if (kind == DiDevKind::Keyboard) {
+        auto* base = static_cast<uint8_t*>(rgdod);
+        const DWORD count = *pdwInOut;
+        DWORD writeIdx = 0;
+        for (DWORD i = 0; i < count; ++i) {
+            const uint8_t* src = base + static_cast<size_t>(i) * cbObjectData;
+            DWORD dwOfs = 0;
+            std::memcpy(&dwOfs, src, sizeof(DWORD));
+            if (ShouldBlockDiKey(dwOfs)) {
+                continue;
+            }
+            if (writeIdx != i) {
+                std::memmove(base + static_cast<size_t>(writeIdx) * cbObjectData, src, cbObjectData);
+            }
+            ++writeIdx;
+        }
+        *pdwInOut = writeIdx;
+    }
+}
+
+HRESULT WINAPI HookedDIGetDeviceState(void* self, DWORD cbData, LPVOID lpvData) {
+    const HRESULT hr = g_origDIGetDeviceState ? g_origDIGetDeviceState(self, cbData, lpvData) : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        FilterDiDeviceState(self, cbData, lpvData);
+    }
+    return hr;
+}
+
+HRESULT WINAPI HookedDIGetDeviceData(void* self, DWORD cbObjectData, void* rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    const HRESULT hr = g_origDIGetDeviceData ? g_origDIGetDeviceData(self, cbObjectData, rgdod, pdwInOut, dwFlags) : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        FilterDiDeviceData(self, cbObjectData, rgdod, pdwInOut);
+    }
+    return hr;
+}
+
+HRESULT WINAPI HookedDIGetDeviceStateKb(void* self, DWORD cbData, LPVOID lpvData) {
+    const HRESULT hr = g_origDIGetDeviceStateKb ? g_origDIGetDeviceStateKb(self, cbData, lpvData) : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        FilterDiDeviceState(self, cbData, lpvData);
+    }
+    return hr;
+}
+
+HRESULT WINAPI HookedDIGetDeviceDataKb(void* self, DWORD cbObjectData, void* rgdod, LPDWORD pdwInOut, DWORD dwFlags) {
+    const HRESULT hr = g_origDIGetDeviceDataKb ? g_origDIGetDeviceDataKb(self, cbObjectData, rgdod, pdwInOut, dwFlags) : E_FAIL;
+    if (SUCCEEDED(hr)) {
+        FilterDiDeviceData(self, cbObjectData, rgdod, pdwInOut);
+    }
+    return hr;
+}
+
+BOOL WINAPI HookedSetCursorPos(int X, int Y) {
+    if (!g_requestUnload.load(std::memory_order_acquire) &&
+        g_suppressGameMouse.load(std::memory_order_relaxed)) {
+        return TRUE;
+    }
+    return g_origSetCursorPos ? g_origSetCursorPos(X, Y) : TRUE;
+}
+
+void InstallInputSuppressionHooks() {
+    // 1. Hook user32!SetCursorPos so BF2142 doesn't fight ImGui by recentering the OS cursor
+    HMODULE hUser32 = GetModuleHandleA("user32.dll");
+    if (hUser32) {
+        void* pSetCursorPos = reinterpret_cast<void*>(GetProcAddress(hUser32, "SetCursorPos"));
+        if (pSetCursorPos &&
+            MH_CreateHook(pSetCursorPos, reinterpret_cast<LPVOID>(&HookedSetCursorPos),
+                          reinterpret_cast<LPVOID*>(&g_origSetCursorPos)) == MH_OK) {
+            if (MH_EnableHook(pSetCursorPos) == MH_OK) {
+                g_targetSetCursorPos = pSetCursorPos;
+            }
+        }
+    }
+
+    // 2. Hook DirectInput8 IDirectInputDevice8A::GetDeviceState (slot 9) & GetDeviceData (slot 10)
+    HMODULE hDi8 = GetModuleHandleA("dinput8.dll");
+    if (!hDi8) {
+        return;
+    }
+    auto fnCreate = reinterpret_cast<FnDirectInput8Create>(GetProcAddress(hDi8, "DirectInput8Create"));
+    if (!fnCreate) {
+        return;
+    }
+    void* pDI = nullptr;
+    if (FAILED(fnCreate(GetModuleHandleA(nullptr), 0x0800, kIidDirectInput8A, &pDI, nullptr)) || !pDI) {
+        return;
+    }
+    using FnCreateDevice = HRESULT(WINAPI*)(void*, const GUID*, void**, void*);
+    using FnRelease = ULONG(WINAPI*)(void*);
+    void** diVt = *reinterpret_cast<void***>(pDI);
+    auto fnCreateDev = reinterpret_cast<FnCreateDevice>(diVt[3]);
+    auto fnReleaseDI = reinterpret_cast<FnRelease>(diVt[2]);
+
+    void* pMouse = nullptr;
+    if (SUCCEEDED(fnCreateDev(pDI, &kGuidSysMouse, &pMouse, nullptr)) && pMouse) {
+        void** devVt = *reinterpret_cast<void***>(pMouse);
+        void* fnState = devVt[9];
+        void* fnData = devVt[10];
+        if (fnState && MH_CreateHook(fnState, reinterpret_cast<LPVOID>(&HookedDIGetDeviceState),
+                                     reinterpret_cast<LPVOID*>(&g_origDIGetDeviceState)) == MH_OK) {
+            if (MH_EnableHook(fnState) == MH_OK) {
+                g_targetDIGetDeviceState = fnState;
+            }
+        }
+        if (fnData && MH_CreateHook(fnData, reinterpret_cast<LPVOID>(&HookedDIGetDeviceData),
+                                    reinterpret_cast<LPVOID*>(&g_origDIGetDeviceData)) == MH_OK) {
+            if (MH_EnableHook(fnData) == MH_OK) {
+                g_targetDIGetDeviceData = fnData;
+            }
+        }
+        reinterpret_cast<FnRelease>(devVt[2])(pMouse);
+    }
+
+    void* pKb = nullptr;
+    if (SUCCEEDED(fnCreateDev(pDI, &kGuidSysKeyboard, &pKb, nullptr)) && pKb) {
+        void** kbVt = *reinterpret_cast<void***>(pKb);
+        void* fnState = kbVt[9];
+        void* fnData = kbVt[10];
+        if (fnState && fnState != g_targetDIGetDeviceState &&
+            MH_CreateHook(fnState, reinterpret_cast<LPVOID>(&HookedDIGetDeviceStateKb),
+                          reinterpret_cast<LPVOID*>(&g_origDIGetDeviceStateKb)) == MH_OK) {
+            if (MH_EnableHook(fnState) == MH_OK) {
+                g_targetDIGetDeviceStateKb = fnState;
+            }
+        }
+        if (fnData && fnData != g_targetDIGetDeviceData &&
+            MH_CreateHook(fnData, reinterpret_cast<LPVOID>(&HookedDIGetDeviceDataKb),
+                          reinterpret_cast<LPVOID*>(&g_origDIGetDeviceDataKb)) == MH_OK) {
+            if (MH_EnableHook(fnData) == MH_OK) {
+                g_targetDIGetDeviceDataKb = fnData;
+            }
+        }
+        reinterpret_cast<FnRelease>(kbVt[2])(pKb);
+    }
+
+    fnReleaseDI(pDI);
+}
+
 LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_requestUnload.load(std::memory_order_acquire)) {
         return CallWindowProcA(g_origWndProc, hWnd, msg, wParam, lParam);
     }
 
-#ifndef DEMO_ONLY_BUILD
-    if (msg == WM_SYSKEYDOWN && wParam == VK_F10) {
-        if ((lParam & (1 << 30)) == 0) {
-            g_cfg.diagOpen = !g_cfg.diagOpen;
-        }
-        return 0;
-    }
+    // Consume WM_SYSKEYUP for F10 so Windows never activates the hidden menu bar
     if (msg == WM_SYSKEYUP && wParam == VK_F10) {
         return 0;
     }
-#endif
 
-    if (msg == WM_KEYDOWN) {
+    // Swallow Spacebar while POV (F6) is enabled so BattleRecorder doesn't switch player/camera for 1 frame
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) && wParam == VK_SPACE &&
+        g_suppressGameSpace.load(std::memory_order_relaxed) && !IsInteractiveUIOpen()) {
+        return 0;
+    }
+
+    // Swallow mouse movement and RMB while POV (F6) is active (and interactive UI is closed),
+    // except allow WM_MOUSEMOVE through while holding 'Q' so the native BattleRecorder Q speed wheel works.
+    if (g_suppressPovMouse.load(std::memory_order_relaxed) &&
+        !g_suppressGameMouse.load(std::memory_order_relaxed)) {
+        if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK) {
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE && !IsQWheelHeld()) {
+            return 0;
+        }
+    }
+
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         const bool firstPress = ((lParam & (1 << 30)) == 0);
         if (firstPress) {
+            const uint32_t vk = static_cast<uint32_t>(wParam);
+
+            // Interactive keybind capture inside Settings -> Controls tab
+            if (g_cfg.showMenu && g_cfg.rebindingAction >= 0 &&
+                g_cfg.rebindingAction < static_cast<int>(ui::kBindActionCount)) {
+                if (vk == VK_ESCAPE) {
+                    g_cfg.rebindingAction = -1;
+                } else if (vk > 0 && vk < 256) {
+                    g_cfg.keybinds[static_cast<size_t>(g_cfg.rebindingAction)] = vk;
+                    g_cfg.rebindingAction = -1;
+                    g_cfg.settingsDirty = true;
+                    g_cfg.SetStatus("Keybind updated");
+                }
+                return 0;
+            }
+
+            // Escape closes whichever overlay modal is open
+            if (vk == VK_ESCAPE) {
+                if (g_cfg.showMenu) {
+                    g_cfg.showMenu = false;
+                    g_cfg.rebindingAction = -1;
+                    g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                    return 0;
+                }
+                if (g_cfg.scoreboardOpen) {
+                    g_cfg.scoreboardOpen = false;
+                    g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                    return 0;
+                }
+#ifndef DEMO_ONLY_BUILD
+                if (g_cfg.diagOpen) {
+                    g_cfg.diagOpen = false;
+                    g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                    return 0;
+                }
+#endif
+            }
+
+            // Unload & Settings Menu always available (even when DEMO_ONLY_BUILD is locked outside a demo)
+            if (vk == g_cfg.KeyFor(ui::BindAction::UnloadDll)) {
+                g_requestUnload.store(true, std::memory_order_release);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::MenuToggle)) {
+                g_cfg.showMenu = !g_cfg.showMenu;
+                if (!g_cfg.showMenu) g_cfg.rebindingAction = -1;
+                g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                return 0;
+            }
+
 #ifdef DEMO_ONLY_BUILD
             if (g_demoOnlyLocked.load(std::memory_order_relaxed)) {
-                if (wParam == VK_END) {
-                    g_requestUnload.store(true, std::memory_order_release);
-                    return 0;
-                }
-                if (wParam == VK_F1) {
-                    g_cfg.showHelp = !g_cfg.showHelp;
-                    return 0;
-                }
-                if (wParam == VK_ESCAPE && g_cfg.showHelp) {
-                    g_cfg.showHelp = false;
-                    return 0;
-                }
                 return CallWindowProcA(g_origWndProc, hWnd, msg, wParam, lParam);
             }
 #endif
-            switch (wParam) {
-                case VK_END:
-                    g_requestUnload.store(true, std::memory_order_release);
-                    return 0;
-                case VK_F1:
-                    g_cfg.showHelp = !g_cfg.showHelp;
-                    return 0;
+
+            if (vk == g_cfg.KeyFor(ui::BindAction::Scoreboard)) {
+                g_cfg.scoreboardOpen = !g_cfg.scoreboardOpen;
+                g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::HudToggle)) {
+                g_cfg.showHUD = !g_cfg.showHUD;
+                g_cfg.settingsDirty = true;
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::NextTarget)) {
+                g_actions.cycleNextTarget.store(true);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::PrevTarget)) {
+                g_actions.cyclePrevTarget.store(true);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::TelemetryToggle)) {
+                g_cfg.showTelemetry = !g_cfg.showTelemetry;
+                g_cfg.settingsDirty = true;
+                g_cfg.SetStatus(g_cfg.showTelemetry ? "Telemetry: ON" : "Telemetry: OFF");
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::EspCycle)) {
+                g_cfg.espMode = (g_cfg.espMode + 1) % 4;
+                g_cfg.settingsDirty = true;
+                static const char* kEspToast[] = {"ESP: Skeleton", "ESP: Box", "ESP: Both", "ESP: Off"};
+                g_cfg.SetStatus(kEspToast[g_cfg.espMode]);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::RadarCycle)) {
+                g_cfg.radarMode = (g_cfg.radarMode + 1) % 4;
+                g_cfg.settingsDirty = true;
+                static const char* kRadToast[] = {"Radar: All", "Radar: View", "Radar: Intel", "Radar: Off"};
+                g_cfg.SetStatus(kRadToast[g_cfg.radarMode]);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::PovToggle)) {
+                g_actions.togglePOV.store(true);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::PovOffsetDec)) {
+                g_actions.povStep.fetch_sub(1);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::PovOffsetInc)) {
+                g_actions.povStep.fetch_add(1);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::LaserCycle)) {
+                g_cfg.laserMode = (g_cfg.laserMode + 1) % 3;
+                g_cfg.settingsDirty = true;
+                static const char* kLasToast[] = {"Laser: Beam", "Laser: Dot", "Laser: Off"};
+                g_cfg.SetStatus(kLasToast[g_cfg.laserMode]);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::LaserLenDec)) {
+                g_cfg.laserLength = math3d::ClampF32(g_cfg.laserLength - 10.0f, 20.0f, 300.0f);
+                g_cfg.settingsDirty = true;
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::LaserLenInc)) {
+                g_cfg.laserLength = math3d::ClampF32(g_cfg.laserLength + 10.0f, 20.0f, 300.0f);
+                g_cfg.settingsDirty = true;
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::ResetAimStats)) {
+                g_actions.resetAnalyzer.store(true);
+                return 0;
+            }
 #ifndef DEMO_ONLY_BUILD
-                case VK_F2:
-                    g_actions.dumpDiagnostics.store(true);
-                    return 0;
+            if (vk == g_cfg.KeyFor(ui::BindAction::DiagToggle)) {
+                g_cfg.diagOpen = !g_cfg.diagOpen;
+                g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::QuickDump)) {
+                g_actions.dumpDiagnostics.store(true);
+                return 0;
+            }
 #endif
-                case VK_INSERT:
-                    g_cfg.showHUD = !g_cfg.showHUD;
-                    return 0;
-                case VK_TAB:
-                    g_cfg.scoreboardOpen = !g_cfg.scoreboardOpen;
-                    return 0;
-                case VK_ESCAPE:
-                    if (g_cfg.scoreboardOpen) {
-                        g_cfg.scoreboardOpen = false;
-                        return 0;
-                    }
-#ifndef DEMO_ONLY_BUILD
-                    if (g_cfg.diagOpen) {
-                        g_cfg.diagOpen = false;
-                        return 0;
-                    }
-#endif
-                    break;
-                case VK_NEXT: // PageDown
-                    g_actions.cycleNextTarget.store(true);
-                    return 0;
-                case VK_PRIOR: // PageUp
-                    g_actions.cyclePrevTarget.store(true);
-                    return 0;
-                case VK_F3:
-                    g_cfg.showTelemetry = !g_cfg.showTelemetry;
-                    g_cfg.SetStatus(g_cfg.showTelemetry ? "Telemetry: ON [F3]" : "Telemetry: OFF [F3]");
-                    return 0;
-                case VK_F4: {
-                    g_cfg.espMode = (g_cfg.espMode + 1) % 4;
-                    static const char* kEspToast[] = {
-                        "ESP: Skeleton [F4]",
-                        "ESP: Box [F4]",
-                        "ESP: Both [F4]",
-                        "ESP: Off [F4]"
-                    };
-                    g_cfg.SetStatus(kEspToast[g_cfg.espMode]);
+            if (vk == VK_OEM_PLUS || vk == VK_ADD) {
+                g_cfg.fovScale = math3d::ClampF32(g_cfg.fovScale + 0.02f, 0.4f, 2.5f);
+                g_cfg.settingsDirty = true;
+                return 0;
+            }
+            if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+                g_cfg.fovScale = math3d::ClampF32(g_cfg.fovScale - 0.02f, 0.4f, 2.5f);
+                g_cfg.settingsDirty = true;
+                return 0;
+            }
+            if (g_cfg.scoreboardOpen) {
+                if (vk == VK_UP) {
+                    g_actions.sbMoveCursor.fetch_sub(1);
                     return 0;
                 }
-                case VK_F5:
-                    g_cfg.radarMode = (g_cfg.radarMode + 1) % 3;
+                if (vk == VK_DOWN) {
+                    g_actions.sbMoveCursor.fetch_add(1);
                     return 0;
-                case VK_F6:
-                    g_actions.togglePOV.store(true);
+                }
+                if (vk == VK_RETURN) {
+                    g_actions.sbConfirmEnter.store(true);
                     return 0;
-                case VK_OEM_4: // [
-                    g_actions.povStep.fetch_sub(1);
-                    return 0;
-                case VK_OEM_6: // ]
-                    g_actions.povStep.fetch_add(1);
-                    return 0;
-                case VK_F7:
-                    g_cfg.laserMode = (g_cfg.laserMode + 1) % 3;
-                    return 0;
-                case VK_F8:
-                    g_cfg.laserLength = math3d::ClampF32(g_cfg.laserLength - 10.0f, 20.0f, 300.0f);
-                    return 0;
-                case VK_F9:
-                    g_cfg.laserLength = math3d::ClampF32(g_cfg.laserLength + 10.0f, 20.0f, 300.0f);
-                    return 0;
-#ifndef DEMO_ONLY_BUILD
-                case VK_F10:
-                    g_cfg.diagOpen = !g_cfg.diagOpen;
-                    return 0;
-#endif
-                case VK_F11:
-                    g_actions.resetAnalyzer.store(true);
-                    return 0;
-                case VK_OEM_PLUS:
-                case VK_ADD:
-                    g_cfg.fovScale = math3d::ClampF32(g_cfg.fovScale + 0.02f, 0.4f, 2.5f);
-                    return 0;
-                case VK_OEM_MINUS:
-                case VK_SUBTRACT:
-                    g_cfg.fovScale = math3d::ClampF32(g_cfg.fovScale - 0.02f, 0.4f, 2.5f);
-                    return 0;
-                case VK_UP:
-                    if (g_cfg.scoreboardOpen) {
-                        g_actions.sbMoveCursor.fetch_sub(1);
-                        return 0;
-                    }
-                    break;
-                case VK_DOWN:
-                    if (g_cfg.scoreboardOpen) {
-                        g_actions.sbMoveCursor.fetch_add(1);
-                        return 0;
-                    }
-                    break;
-                case VK_RETURN:
-                    if (g_cfg.scoreboardOpen) {
-                        g_actions.sbConfirmEnter.store(true);
-                        return 0;
-                    }
-                    break;
-                default:
-                    break;
+                }
             }
         }
     }
 
-#ifdef DEMO_ONLY_BUILD
-    const bool interactiveUI = g_cfg.scoreboardOpen;
-#else
-    const bool interactiveUI = g_cfg.scoreboardOpen || g_cfg.diagOpen;
-#endif
+    const bool interactiveUI = IsInteractiveUIOpen();
     if (interactiveUI && g_imguiInitialized) {
-        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) {
-            g_win32MouseBtnSeen.store(true, std::memory_order_relaxed);
-        }
-        if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
-            return 1;
-        }
+        // Mouse position and LMB/RMB button state are fed reliably from GetCursorPos/GetAsyncKeyState
+        // on the render thread (DirectInput8 can swallow partial WM_LBUTTONUP messages).
+        // Consume raw mouse messages here so BF2142 never rotates/clicks behind ImGui, while still
+        // forwarding wheel & keyboard/char messages to ImGui.
         switch (msg) {
             case WM_MOUSEMOVE:
             case WM_LBUTTONDOWN:
@@ -361,10 +747,18 @@ LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             case WM_LBUTTONDBLCLK:
             case WM_RBUTTONDOWN:
             case WM_RBUTTONUP:
-            case WM_MOUSEWHEEL:
+            case WM_RBUTTONDBLCLK:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
                 return 0;
             default:
                 break;
+        }
+        if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
+            return 1;
+        }
+        if (msg == WM_MOUSEWHEEL) {
+            return 0;
         }
     }
 
@@ -670,8 +1064,17 @@ void EnsureDiagProbeHooksInstalled(uintptr_t bf2142Base) {
 #endif
 
 void CleanupOnRenderThread() {
+    g_suppressGameMouse.store(false, std::memory_order_relaxed);
+    g_suppressGameSpace.store(false, std::memory_order_relaxed);
+    g_suppressPovMouse.store(false, std::memory_order_relaxed);
+    g_bottomBarActive = false;
     RestoreAllZoomedCameras();
     g_reader.RestoreCameraDefaultFOV();
+    g_reader.RestoreDemoPlaybackSpeed();
+    if (g_cfg.settingsDirty) {
+        ui::SaveSettingsToIni(g_cfg);
+        g_cfg.settingsDirty = false;
+    }
     if (g_cfg.povEnabled) {
         if (g_cfg.povRestoreCamMode != 0 && g_cfg.hasSelectedTarget) {
             g_reader.SetDemoFollowPlayer(g_cfg.selectedTargetID, false);
@@ -683,6 +1086,7 @@ void CleanupOnRenderThread() {
     }
 
     g_analyzer.FlushAndClose();
+    g_minimapTex.Release();
 
     if (g_origWndProc && g_gameHwnd && IsWindow(g_gameHwnd)) {
         SetWindowLongPtrA(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
@@ -720,11 +1124,21 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
         char msg[48];
         std::snprintf(msg, sizeof(msg), "POV Offset: +%.2fm", g_cfg.povForwardOffset);
         g_cfg.SetStatus(msg);
+        g_cfg.settingsDirty = true;
     }
 
     ui::FrameSnapshot snap{};
     snap.screenW = screenW;
     snap.screenH = screenH;
+    if (g_gameHwnd && GetForegroundWindow() == g_gameHwnd) {
+        POINT pt{};
+        RECT rc{};
+        if (GetCursorPos(&pt) && ScreenToClient(g_gameHwnd, &pt) &&
+            GetClientRect(g_gameHwnd, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+            snap.mouseX = static_cast<float>(pt.x) * (screenW / static_cast<float>(rc.right - rc.left));
+            snap.mouseY = static_cast<float>(pt.y) * (screenH / static_cast<float>(rc.bottom - rc.top));
+        }
+    }
 
     g_reader.ResolveManagers(snap.classMgr, snap.playerMgr, snap.renderer);
     snap.bf2142Base = g_reader.BF2142Base();
@@ -743,34 +1157,76 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
         snap.cam.vpHeight = screenH;
     }
     snap.demoState = g_reader.ReadDemoState();
+#ifndef DEMO_ONLY_BUILD
+    snap.lastSpeedWrite = g_reader.LastSpeedWrite();
+#endif
+
+    // Always resolve current level name & player list so we can distinguish an active demo match
+    // from the BF2142 main menu / loading screen cleanly in both builds.
+    g_minimapTex.Update(device, snap.bf2142Base);
+    snap.minimapTex = g_minimapTex.Texture();
+    snap.minimapBounds = g_minimapTex.Bounds();
+    snap.minimapLevelName = g_minimapTex.LevelName();
+
+    snap.players = g_reader.ReadPlayers(snap.playerMgr, snap.cam.pos);
+    bool hasValidWorldPlayer = false;
+    if (snap.players.validList && !snap.players.allPlayers.empty()) {
+        if (!snap.players.alivePlayers.empty()) {
+            hasValidWorldPlayer = true;
+        } else {
+            for (const auto& p : snap.players.allPlayers) {
+                if (p.soldierPtr != 0 || p.hasWorldPos) {
+                    hasValidWorldPlayer = true;
+                    break;
+                }
+            }
+        }
+    }
+    snap.hasLoadedWorld = !snap.minimapLevelName.empty() &&
+                          snap.activeCam != 0 &&
+                          snap.cam.hasValidProj &&
+                          hasValidWorldPlayer;
+    snap.inActiveDemoMatch = snap.demoState.demoActive && snap.hasLoadedWorld && !snap.demoState.inMenu;
+    const bool demoPausedInWorld = snap.demoState.demoPaused && snap.hasLoadedWorld && !snap.demoState.inMenu;
 
 #ifdef DEMO_ONLY_BUILD
-    const bool demoLocked = !snap.demoState.demoActive;
+    const bool demoLocked = !snap.inActiveDemoMatch && !demoPausedInWorld;
     g_demoOnlyLocked.store(demoLocked, std::memory_order_relaxed);
+#else
+    const bool demoLocked = !snap.inActiveDemoMatch && !demoPausedInWorld;
+#endif
+
+    if (!snap.inActiveDemoMatch) {
+        if (g_cfg.povEnabled || g_cfg.povActive) {
+            g_cfg.povEnabled = false;
+            g_cfg.povActive = false;
+            RestoreAllZoomedCameras();
+            g_reader.RestoreCameraDefaultFOV(snap.activeCam);
+        } else if (g_povZoomScale.load(std::memory_order_relaxed) < 0.999f) {
+            RestoreAllZoomedCameras();
+        }
+        g_suppressGameSpace.store(false, std::memory_order_relaxed);
+        g_suppressPovMouse.store(false, std::memory_order_relaxed);
+    }
+
     if (demoLocked) {
-        g_cfg.espMode = 3;   // Off
-        g_cfg.radarMode = 2; // Off
-        g_cfg.laserMode = 2; // Off
-        g_cfg.showTelemetry = false;
-        g_cfg.povEnabled = false;
-        g_cfg.povActive = false;
         g_cfg.scoreboardOpen = false;
-        RestoreAllZoomedCameras();
-        g_reader.RestoreCameraDefaultFOV(snap.activeCam);
+        g_bottomBarActive = false;
+        g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+        g_reader.RestoreDemoPlaybackSpeed();
         g_actions.cycleNextTarget.store(false);
         g_actions.cyclePrevTarget.store(false);
         g_actions.togglePOV.store(false);
         g_actions.povStep.store(0);
         g_actions.resetAnalyzer.store(false);
-        g_actions.dumpDiagnostics.store(false);
         g_actions.sbConfirmEnter.store(false);
         g_actions.sbMoveCursor.store(0);
-    }
-#else
-    constexpr bool demoLocked = false;
+#ifdef DEMO_ONLY_BUILD
+        g_actions.dumpDiagnostics.store(false);
 #endif
+    }
 
-    if (!demoLocked) {
+    if (snap.inActiveDemoMatch) {
     // Handle F6 POV toggle
     if (g_actions.togglePOV.exchange(false)) {
         if (!g_cfg.povEnabled) {
@@ -799,7 +1255,6 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
         }
     }
 
-    snap.players = g_reader.ReadPlayers(snap.playerMgr, snap.cam.pos);
     const auto& allPlayers = snap.players.allPlayers;
     const auto& alivePlayers = snap.players.alivePlayers;
 
@@ -965,6 +1420,9 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
                 snap.cam.fovRad24 = renderedFov24;
             }
             snap.demoState = g_reader.ReadDemoState();
+#ifndef DEMO_ONLY_BUILD
+    snap.lastSpeedWrite = g_reader.LastSpeedWrite();
+#endif
         }
     }
     if (g_cfg.povActive && snap.targetPlayer && snap.targetPlayer->isAlive &&
@@ -974,6 +1432,9 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
     } else if (g_povZoomScale.load(std::memory_order_relaxed) < 0.999f) {
         RestoreAllZoomedCameras();
     }
+    const bool povSuppress = (g_cfg.povEnabled || g_cfg.povActive);
+    g_suppressGameSpace.store(povSuppress, std::memory_order_relaxed);
+    g_suppressPovMouse.store(povSuppress, std::memory_order_relaxed);
 
     math3d::Vec3 aimPt{};
     snap.bf2142Base = g_reader.BF2142Base();
@@ -1011,18 +1472,22 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
 
     // Begin ImGui frame
     ImGuiIO& io = ImGui::GetIO();
-#ifdef DEMO_ONLY_BUILD
-    const bool interactiveUI = g_cfg.scoreboardOpen;
-#else
-    const bool interactiveUI = (g_cfg.scoreboardOpen || g_cfg.diagOpen);
-#endif
+    const bool bottomHover = (snap.inActiveDemoMatch || demoPausedInWorld) &&
+                             (snap.mouseY >= screenH - 64.0f) &&
+                             (snap.mouseX >= screenW * 0.22f) &&
+                             (snap.mouseX <= screenW * 0.78f);
+    if (bottomHover) {
+        g_bottomBarActive = true;
+    }
+    const bool interactiveUI = IsInteractiveUIOpen();
+    g_suppressGameMouse.store(interactiveUI, std::memory_order_relaxed);
     io.MouseDrawCursor = interactiveUI;
 
     ImGui_ImplDX9_NewFrame();
     ImGui_ImplWin32_NewFrame();
 
-    // DirectInput8 in BF2142 can swallow WM_LBUTTONDOWN/WM_LBUTTONUP while the OS cursor
-    // still moves. Keep mouse position and button state synced when an interactive panel is open.
+    // DirectInput8 in BF2142 can swallow partial WM_LBUTTONUP/WM_LBUTTONDOWN messages while
+    // GetCursorPos/GetAsyncKeyState always report exact OS cursor and button transitions.
     if (interactiveUI && g_gameHwnd && GetForegroundWindow() == g_gameHwnd) {
         POINT pt{};
         if (GetCursorPos(&pt) && ScreenToClient(g_gameHwnd, &pt)) {
@@ -1036,35 +1501,35 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
             }
         }
 
-        if (!g_win32MouseBtnSeen.load(std::memory_order_relaxed)) {
-            const SHORT lmbState = GetAsyncKeyState(VK_LBUTTON);
-            const SHORT rmbState = GetAsyncKeyState(VK_RBUTTON);
-            const bool lmbNow = (lmbState & 0x8000) != 0;
-            const bool rmbNow = (rmbState & 0x8000) != 0;
+        const SHORT lmbState = GetAsyncKeyState(VK_LBUTTON);
+        const SHORT rmbState = GetAsyncKeyState(VK_RBUTTON);
+        const bool lmbNow = (lmbState & 0x8000) != 0;
+        const bool rmbNow = (rmbState & 0x8000) != 0;
 
-            if (!g_wasInteractiveUI) {
-                g_polledLmbDown = lmbNow;
-                g_polledRmbDown = rmbNow;
+        if (!g_wasInteractiveUI) {
+            g_polledLmbDown = lmbNow;
+            g_polledRmbDown = rmbNow;
+            g_pendingPolledLmbRelease = false;
+            io.AddMouseButtonEvent(0, false);
+            io.AddMouseButtonEvent(1, false);
+        } else {
+            if (g_pendingPolledLmbRelease) {
+                io.AddMouseButtonEvent(0, false);
+                g_polledLmbDown = false;
                 g_pendingPolledLmbRelease = false;
-            } else {
-                if (g_pendingPolledLmbRelease) {
-                    io.AddMouseButtonEvent(0, false);
-                    g_polledLmbDown = false;
-                    g_pendingPolledLmbRelease = false;
-                } else if (lmbNow != g_polledLmbDown) {
-                    io.AddMouseButtonEvent(0, lmbNow);
-                    g_polledLmbDown = lmbNow;
-                } else if (!lmbNow && !g_polledLmbDown && (lmbState & 0x0001) != 0) {
-                    // Fast click-and-release between two frames
-                    io.AddMouseButtonEvent(0, true);
-                    g_polledLmbDown = true;
-                    g_pendingPolledLmbRelease = true;
-                }
+            } else if (lmbNow != g_polledLmbDown) {
+                io.AddMouseButtonEvent(0, lmbNow);
+                g_polledLmbDown = lmbNow;
+            } else if (!lmbNow && !g_polledLmbDown && (lmbState & 0x0001) != 0) {
+                // Fast click-and-release between two frames
+                io.AddMouseButtonEvent(0, true);
+                g_polledLmbDown = true;
+                g_pendingPolledLmbRelease = true;
+            }
 
-                if (rmbNow != g_polledRmbDown) {
-                    io.AddMouseButtonEvent(1, rmbNow);
-                    g_polledRmbDown = rmbNow;
-                }
+            if (rmbNow != g_polledRmbDown) {
+                io.AddMouseButtonEvent(1, rmbNow);
+                g_polledRmbDown = rmbNow;
             }
         }
         g_wasInteractiveUI = true;
@@ -1083,10 +1548,8 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
 
     ImGui::NewFrame();
 
-    int32_t clickedTargetID = -1;
-    bool uiSwitchedTarget = false;
-    bool closeScoreboard = false;
-    ui::RenderAll(g_cfg, snap, g_analyzer, clickedTargetID, uiSwitchedTarget, closeScoreboard);
+    ui::UIActionOutputs uiOut{};
+    ui::RenderAll(g_cfg, snap, g_analyzer, uiOut);
 
     ImGui::EndFrame();
 
@@ -1100,30 +1563,68 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
 
     device->SetRenderState(D3DRS_SRGBWRITEENABLE, prevSrgb);
 
-    if (!demoLocked && uiSwitchedTarget && clickedTargetID >= 0) {
-        if (!g_cfg.hasSelectedTarget || g_cfg.selectedTargetID != clickedTargetID) {
-            g_cfg.selectedTargetID = clickedTargetID;
-            g_cfg.selectedTargetAddr = 0;
-            g_cfg.selectedTargetName.clear();
-            for (const auto& p : snap.players.allPlayers) {
-                if (p.id == clickedTargetID) {
-                    g_cfg.selectedTargetAddr = p.addr;
-                    g_cfg.selectedTargetName = p.name;
-                    break;
-                }
+    g_bottomBarActive = uiOut.bottomBarActive;
+
+    if (uiOut.requestTogglePOV) {
+        g_actions.togglePOV.store(true);
+    }
+    if (uiOut.requestResetAnalyzer) {
+        g_actions.resetAnalyzer.store(true);
+    }
+#ifndef DEMO_ONLY_BUILD
+    if (uiOut.requestDumpDiagnostics) {
+        g_actions.dumpDiagnostics.store(true);
+    }
+#endif
+    if (!demoLocked) {
+        if (uiOut.requestSetSpeed) {
+            if (g_reader.SetDemoPlaybackSpeed(uiOut.desiredSpeed)) {
+                char msg[48];
+                std::snprintf(msg, sizeof(msg), "Speed: %.0f%%", uiOut.desiredSpeed * 100.0f);
+                g_cfg.SetStatus(msg);
             }
-            g_cfg.hasSelectedTarget = true;
-            g_analyzer.Reset(g_cfg.selectedTargetID,
-                             g_cfg.selectedTargetName.empty() ? "Target" : g_cfg.selectedTargetName,
-                             "TARGET SWITCH");
         }
-        if (g_reader.SetDemoFollowPlayer(g_cfg.selectedTargetID, g_cfg.povEnabled)) {
-            g_lastDemoFollowID = g_cfg.selectedTargetID;
-            g_hasLastDemoFollow = true;
+        if (uiOut.requestTogglePause) {
+            if (g_reader.ToggleDemoPause()) {
+                g_cfg.SetStatus(snap.demoState.demoPaused ? "Demo: Resumed" : "Demo: Paused");
+            }
+        }
+        if (uiOut.requestRestartDemo) {
+            if (g_reader.RestartDemoPlayback()) {
+                g_cfg.SetStatus("Demo: Restarted");
+            }
+        }
+        if (uiOut.userSwitchedTarget && uiOut.pickedTargetID >= 0) {
+            if (!g_cfg.hasSelectedTarget || g_cfg.selectedTargetID != uiOut.pickedTargetID) {
+                g_cfg.selectedTargetID = uiOut.pickedTargetID;
+                g_cfg.selectedTargetAddr = 0;
+                g_cfg.selectedTargetName.clear();
+                for (const auto& p : snap.players.allPlayers) {
+                    if (p.id == uiOut.pickedTargetID) {
+                        g_cfg.selectedTargetAddr = p.addr;
+                        g_cfg.selectedTargetName = p.name;
+                        break;
+                    }
+                }
+                g_cfg.hasSelectedTarget = true;
+                g_analyzer.Reset(g_cfg.selectedTargetID,
+                                 g_cfg.selectedTargetName.empty() ? "Target" : g_cfg.selectedTargetName,
+                                 "TARGET SWITCH");
+            }
+            if (g_reader.SetDemoFollowPlayer(g_cfg.selectedTargetID, g_cfg.povEnabled)) {
+                g_lastDemoFollowID = g_cfg.selectedTargetID;
+                g_hasLastDemoFollow = true;
+            }
         }
     }
-    if (closeScoreboard) {
+    if (uiOut.requestCloseScoreboard) {
         g_cfg.scoreboardOpen = false;
+    }
+    g_suppressGameMouse.store(IsInteractiveUIOpen(), std::memory_order_relaxed);
+
+    if (g_cfg.settingsDirty) {
+        ui::SaveSettingsToIni(g_cfg);
+        g_cfg.settingsDirty = false;
     }
 }
 
@@ -1156,6 +1657,7 @@ HRESULT WINAPI HookedEndScene(IDirect3DDevice9* device) {
 DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     HMODULE selfMod = static_cast<HMODULE>(lpParam);
     safemem::InitModulePaths(selfMod);
+    ui::LoadSettingsFromIni(g_cfg);
     safemem::InstallVectoredCrashLogger();
     raycast::InstallVehGuard();
 
@@ -1173,6 +1675,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (!QueryD3D9DeviceVTable(d3d9Vtbl, 119)) {
         safemem::LogCrash("Failed to query IDirect3DDevice9 vtable");
         g_analyzer.FlushAndClose();
+    g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
@@ -1185,6 +1688,7 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (MH_Initialize() != MH_OK) {
         safemem::LogCrash("MH_Initialize failed");
         g_analyzer.FlushAndClose();
+    g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
@@ -1197,12 +1701,14 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
         safemem::LogCrash("MH_CreateHook / MH_EnableHook failed");
         MH_Uninitialize();
         g_analyzer.FlushAndClose();
+    g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
         FreeLibraryAndExitThread(selfMod, 1);
         return 1;
     }
 
+    InstallInputSuppressionHooks();
     g_running.store(true, std::memory_order_release);
 
     // Wait until End hotkey signals clean unload
@@ -1220,6 +1726,11 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     }
 
     MH_DisableHook(MH_ALL_HOOKS);
+    if (g_targetDIGetDeviceDataKb) MH_RemoveHook(g_targetDIGetDeviceDataKb);
+    if (g_targetDIGetDeviceStateKb) MH_RemoveHook(g_targetDIGetDeviceStateKb);
+    if (g_targetDIGetDeviceData) MH_RemoveHook(g_targetDIGetDeviceData);
+    if (g_targetDIGetDeviceState) MH_RemoveHook(g_targetDIGetDeviceState);
+    if (g_targetSetCursorPos) MH_RemoveHook(g_targetSetCursorPos);
 #ifndef DEMO_ONLY_BUILD
     if (g_targetHudMinimapTick) MH_RemoveHook(g_targetHudMinimapTick);
     if (g_targetSpottedExecute) MH_RemoveHook(g_targetSpottedExecute);

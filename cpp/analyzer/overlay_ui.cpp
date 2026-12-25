@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <sstream>
 #include <unordered_map>
 
@@ -598,10 +599,195 @@ void RenderLasers(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapsho
 }
 
 struct ActiveUavZone {
+    uintptr_t obj = 0;
     math3d::Vec3 pos{};
-    float radius = 45.0f;
-    uint32_t team = 0;
+    float radius = 50.0f;
+    uint32_t team = 0; // 0 = neutral/unknown, 1 or 2 = team
+    bool isRadialRadar = false;
+    bool isSonar = false;
 };
+
+enum class UavFaction : uint8_t {
+    None = 0,
+    EU = 1,
+    PAC = 2
+};
+
+static std::string ToLowerAscii(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+        out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch));
+    }
+    return out;
+}
+
+static std::string ReadObjectTemplateNameSafe(uintptr_t tmpl) {
+    if (!safemem::IsReadableRange(tmpl, 0x48)) {
+        return {};
+    }
+    // ObjectTemplate::getName() (vt[+0x28] = 0x004B7510) returns std::string at tmpl + 0x0C
+    std::string name = safemem::SafeReadStdString(tmpl + 0x0C, 64);
+    if (name.empty()) {
+        name = safemem::SafeReadStdString(tmpl + 0x28, 64);
+    }
+    return name;
+}
+
+static UavFaction ClassifyCommanderUavTemplateName(const std::string& name) {
+    if (name.empty()) {
+        return UavFaction::None;
+    }
+    const std::string lower = ToLowerAscii(name);
+    if (lower == "eu_drone") {
+        return UavFaction::EU;
+    }
+    if (lower == "pac_drone") {
+        return UavFaction::PAC;
+    }
+    return UavFaction::None;
+}
+
+static bool IsDeployedSonarTemplateName(const std::string& name) {
+    if (name.empty()) {
+        return false;
+    }
+    const std::string lower = ToLowerAscii(name);
+    return (lower == "bp1_sonar_projectile" || lower == "bp1_grenade_radar_projectile");
+}
+
+static uint32_t InferTeamFromNearestPlayer(const game::PlayerListResult& players, const math3d::Vec3& pos, float maxDist = 15.0f) {
+    const float maxDistSq = maxDist * maxDist;
+    float bestDistSq = maxDistSq;
+    uint32_t bestTeam = 0;
+    for (const auto& p : players.alivePlayers) {
+        if (!p.isAlive || (p.team != 1 && p.team != 2) || (!p.hasWorldPos && !p.hasPose)) {
+            continue;
+        }
+        const math3d::Vec3 pPos = p.hasWorldPos ? p.worldPos : p.eyePos;
+        const float dx = pPos.x - pos.x;
+        const float dy = pPos.y - pos.y;
+        const float dz = pPos.z - pos.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= bestDistSq) {
+            bestDistSq = d2;
+            bestTeam = p.team;
+        }
+    }
+    return bestTeam;
+}
+
+static void InferFactionTeams(
+    const game::PlayerListResult& players,
+    uint32_t& outEuTeam,
+    uint32_t& outPacTeam) {
+    outEuTeam = 2;
+    outPacTeam = 1;
+    int checked = 0;
+    for (const auto& p : players.alivePlayers) {
+        if (checked >= 16) break;
+        if (p.soldierPtr == 0 || (p.team != 1 && p.team != 2)) continue;
+        uintptr_t tmpl = 0;
+        if (!safemem::SafeRead<uintptr_t>(p.soldierPtr + 0x24, tmpl) || tmpl < safemem::kMinUserAddr) {
+            continue;
+        }
+        ++checked;
+        const std::string lower = ToLowerAscii(ReadObjectTemplateNameSafe(tmpl));
+        if (lower.rfind("eu_", 0) == 0) {
+            outEuTeam = p.team;
+            outPacTeam = (p.team == 1) ? 2u : 1u;
+            return;
+        }
+        if (lower.rfind("pac_", 0) == 0) {
+            outPacTeam = p.team;
+            outEuTeam = (p.team == 1) ? 2u : 1u;
+            return;
+        }
+    }
+}
+
+static uint32_t ReadObjectTeamSafe(uintptr_t bf2142Base, uintptr_t obj) {
+    if (bf2142Base == 0 || !safemem::IsReadableRange(obj, 0x40)) {
+        return 0;
+    }
+    // Walk to root parent (matches CObject::getRootParent at 0x006F1D70)
+    uintptr_t cur = obj;
+    for (int hop = 0; hop < 6; ++hop) {
+        uint8_t rootFlags = 0;
+        if (!safemem::SafeRead<uint8_t>(cur + game::offsets::kObjectRootFlags17, rootFlags)) {
+            break;
+        }
+        if ((rootFlags & 0x01) != 0) {
+            break;
+        }
+        uintptr_t parent = 0;
+        if (!safemem::SafeRead<uintptr_t>(cur + game::offsets::kObjectParent34, parent) ||
+            !safemem::IsReadableRange(parent, 0x40) || parent == cur) {
+            break;
+        }
+        cur = parent;
+    }
+    // Query IID_PCO (*(bf2142Base + 0x59889C)) via vt[0x0C] and call PCO->vt[0x9C]() (getTeam)
+    uint32_t iidPco = 0;
+    uintptr_t vt = 0;
+    uintptr_t fnQI = 0;
+    if (!safemem::SafeRead<uint32_t>(bf2142Base + 0x59889C, iidPco) || iidPco == 0 ||
+        !safemem::SafeRead<uintptr_t>(cur, vt) ||
+        !safemem::SafeRead<uintptr_t>(vt + 0x0C, fnQI) ||
+        !safemem::IsExecutableAddr(fnQI)) {
+        return 0;
+    }
+    using FnQueryIface = uintptr_t(__thiscall*)(void*, uint32_t);
+    const uintptr_t pco = reinterpret_cast<FnQueryIface>(fnQI)(reinterpret_cast<void*>(cur), iidPco);
+    if (!safemem::IsReadableRange(pco, 0x20)) {
+        return 0;
+    }
+    uintptr_t pcoVt = 0;
+    uintptr_t fnGetTeam = 0;
+    if (!safemem::SafeRead<uintptr_t>(pco, pcoVt) ||
+        !safemem::SafeRead<uintptr_t>(pcoVt + 0x9C, fnGetTeam) ||
+        !safemem::IsExecutableAddr(fnGetTeam)) {
+        return 0;
+    }
+    using FnGetTeam = uint32_t(__thiscall*)(void*);
+    const uint32_t team = reinterpret_cast<FnGetTeam>(fnGetTeam)(reinterpret_cast<void*>(pco));
+    return (team <= 4) ? team : 0;
+}
+
+static bool ReadObjectAbilityRadarSafe(
+    uintptr_t bf2142Base,
+    uintptr_t tmpl,
+    bool& outRadialRadar,
+    int32_t& outRadarRadius) {
+    outRadialRadar = false;
+    outRadarRadius = 0;
+    if (bf2142Base == 0 || !safemem::IsReadableRange(tmpl, 0x30)) {
+        return false;
+    }
+    uint32_t iidAbility = 0;
+    uintptr_t tmplVt = 0;
+    uintptr_t fnGetComp = 0;
+    if (!safemem::SafeRead<uint32_t>(bf2142Base + 0x518E10, iidAbility) || iidAbility == 0 ||
+        !safemem::SafeRead<uintptr_t>(tmpl, tmplVt) ||
+        !safemem::SafeRead<uintptr_t>(tmplVt + 0x58, fnGetComp) ||
+        !safemem::IsExecutableAddr(fnGetComp)) {
+        return false;
+    }
+    using FnGetComp = uintptr_t(__thiscall*)(void*, uint32_t);
+    const uintptr_t abilTmpl = reinterpret_cast<FnGetComp>(fnGetComp)(reinterpret_cast<void*>(tmpl), iidAbility);
+    if (!safemem::IsReadableRange(abilTmpl, 0x28)) {
+        return false;
+    }
+    uint8_t radial = 0;
+    int32_t radius = 0;
+    if (!safemem::SafeRead<uint8_t>(abilTmpl + 0x21, radial) ||
+        !safemem::SafeRead<int32_t>(abilTmpl + 0x1C, radius)) {
+        return false;
+    }
+    outRadialRadar = (radial != 0);
+    outRadarRadius = radius;
+    return true;
+}
 
 static bool ReadObjectWorldPosSafe(uintptr_t obj, math3d::Vec3& outPos) {
     if (!safemem::IsReadableRange(obj, 0xE0)) {
@@ -637,76 +823,423 @@ static bool ReadObjectWorldPosSafe(uintptr_t obj, math3d::Vec3& outPos) {
     return false;
 }
 
-static void ReadActiveUAVs(uintptr_t bf2142Base, std::vector<ActiveUavZone>& out) {
+static void ReadActiveUAVs(
+    uintptr_t bf2142Base,
+    const game::PlayerListResult& players,
+    std::vector<ActiveUavZone>& out) {
     out.clear();
     if (bf2142Base == 0) {
         return;
     }
-    uint8_t initGuard = 0;
-    if (!safemem::SafeRead<uint8_t>(bf2142Base + 0x667444, initGuard) || initGuard == 0) {
-        return;
-    }
-    const uintptr_t uavMgrAddr = bf2142Base + 0x667410;
-    for (int teamIdx = 1; teamIdx <= 2; ++teamIdx) {
-        uintptr_t entryPtr = 0;
-        const uint32_t entryOff = (teamIdx == 1) ? 0x08u : 0x0Cu;
-        if (!safemem::SafeRead<uintptr_t>(uavMgrAddr + entryOff, entryPtr) ||
-            !safemem::IsReadableRange(entryPtr, 0x18)) {
-            continue;
-        }
-        uintptr_t listHead = 0;
-        uint32_t activeCount = 0;
-        int32_t owningTeam = 0;
-        if (!safemem::SafeRead<uintptr_t>(entryPtr + 0x08, listHead) ||
-            !safemem::SafeRead<uint32_t>(entryPtr + 0x0C, activeCount) ||
-            activeCount == 0 || activeCount > 32 ||
-            !safemem::IsReadableRange(listHead, 0x0C)) {
-            continue;
-        }
-        safemem::SafeRead<int32_t>(entryPtr + 0x10, owningTeam);
-        const uint32_t uavTeam = (owningTeam == 1 || owningTeam == 2)
-                                     ? static_cast<uint32_t>(owningTeam)
-                                     : static_cast<uint32_t>(teamIdx);
 
-        uintptr_t node = 0;
-        if (!safemem::SafeRead<uintptr_t>(listHead, node)) {
-            continue;
-        }
-        for (uint32_t k = 0; k < activeCount && k < 16 && node != 0 && node != listHead; ++k) {
-            uintptr_t nextNode = 0;
-            uintptr_t uavObj = 0;
-            if (!safemem::SafeRead<uintptr_t>(node, nextNode) ||
-                !safemem::SafeRead<uintptr_t>(node + 0x08, uavObj)) {
-                break;
+    auto appendUnique = [&](const ActiveUavZone& cand) {
+        for (const auto& existing : out) {
+            if (existing.obj != 0 && existing.obj == cand.obj) {
+                return;
             }
-            if (safemem::IsReadableRange(uavObj, 0x30)) {
-                uint8_t objFlags = 0;
-                safemem::SafeRead<uint8_t>(uavObj + game::offsets::kObjectFlags, objFlags);
-                if ((objFlags & game::offsets::kObjectFlagDead) == 0) {
-                    math3d::Vec3 pos{};
-                    if (ReadObjectWorldPosSafe(uavObj, pos)) {
-                        float radius = 45.0f;
-                        uintptr_t tmpl = 0;
-                        if (safemem::SafeRead<uintptr_t>(uavObj + 0x24, tmpl) &&
-                            safemem::IsReadableRange(tmpl, 0x2A8)) {
-                            float rawRad = 0.0f;
-                            if (safemem::SafeRead<float>(tmpl + 0x2A0, rawRad) &&
-                                std::isfinite(rawRad) && rawRad >= 5.0f && rawRad <= 250.0f) {
-                                radius = rawRad;
+            const float dx = existing.pos.x - cand.pos.x;
+            const float dz = existing.pos.z - cand.pos.z;
+            if ((dx * dx + dz * dz) < 25.0f && existing.team == cand.team) {
+                return;
+            }
+        }
+        out.push_back(cand);
+    };
+
+    // 1. UAVManager singleton (BF2142.exe + 0x667410)
+    uint8_t initGuard = 0;
+    if (safemem::SafeRead<uint8_t>(bf2142Base + 0x667444, initGuard) && initGuard != 0) {
+        const uintptr_t uavMgrAddr = bf2142Base + 0x667410;
+        for (int teamIdx = 1; teamIdx <= 2; ++teamIdx) {
+            uintptr_t entryPtr = 0;
+            const uint32_t entryOff = (teamIdx == 1) ? 0x08u : 0x0Cu;
+            if (!safemem::SafeRead<uintptr_t>(uavMgrAddr + entryOff, entryPtr) ||
+                !safemem::IsReadableRange(entryPtr, 0x18)) {
+                continue;
+            }
+            uintptr_t listHead = 0;
+            uint32_t activeCount = 0;
+            int32_t owningTeam = 0;
+            if (!safemem::SafeRead<uintptr_t>(entryPtr + 0x08, listHead) ||
+                !safemem::SafeRead<uint32_t>(entryPtr + 0x0C, activeCount) ||
+                activeCount == 0 || activeCount > 32 ||
+                !safemem::IsReadableRange(listHead, 0x0C)) {
+                continue;
+            }
+            safemem::SafeRead<int32_t>(entryPtr + 0x10, owningTeam);
+            const uint32_t uavTeam = (owningTeam == 1 || owningTeam == 2)
+                                         ? static_cast<uint32_t>(owningTeam)
+                                         : static_cast<uint32_t>(teamIdx);
+
+            uintptr_t node = 0;
+            if (!safemem::SafeRead<uintptr_t>(listHead, node)) {
+                continue;
+            }
+            for (uint32_t k = 0; k < activeCount && k < 16 && node != 0 && node != listHead; ++k) {
+                uintptr_t nextNode = 0;
+                uintptr_t uavObj = 0;
+                if (!safemem::SafeRead<uintptr_t>(node, nextNode) ||
+                    !safemem::SafeRead<uintptr_t>(node + 0x08, uavObj)) {
+                    break;
+                }
+                if (safemem::IsReadableRange(uavObj, 0x30)) {
+                    uint8_t objFlags = 0;
+                    safemem::SafeRead<uint8_t>(uavObj + game::offsets::kObjectFlags, objFlags);
+                    if ((objFlags & game::offsets::kObjectFlagDead) == 0) {
+                        math3d::Vec3 pos{};
+                        if (ReadObjectWorldPosSafe(uavObj, pos)) {
+                            float radius = 50.0f;
+                            uintptr_t tmpl = 0;
+                            if (safemem::SafeRead<uintptr_t>(uavObj + 0x24, tmpl) &&
+                                safemem::IsReadableRange(tmpl, 0x2A8)) {
+                                float rawRad = 0.0f;
+                                if (safemem::SafeRead<float>(tmpl + 0x2A0, rawRad) &&
+                                    std::isfinite(rawRad) && rawRad > 1.0f && rawRad <= 250.0f) {
+                                    radius = rawRad;
+                                }
                             }
+                            appendUnique(ActiveUavZone{uavObj, pos, radius, uavTeam});
                         }
-                        out.push_back(ActiveUavZone{pos, radius, uavTeam});
                     }
                 }
+                node = nextNode;
             }
-            node = nextNode;
         }
     }
+
+    // 2. Cached ObjectManager scan (throttled ~5 Hz) for Commander UAVs ("eu_drone" / "pac_drone"),
+    //    deployed Motion Sonars ("bp1_sonar_projectile" / "bp1_grenade_radar_projectile"),
+    //    and active RadialRadar objects (AbilityComponentTemplate +0x21 != 0, radius +0x1C)
+    struct TmplUavCacheEntry {
+        bool isUav = false;
+        bool isRadialRadar = false;
+        bool isSonar = false;
+        UavFaction faction = UavFaction::None;
+        float radius = 50.0f;
+    };
+    struct CachedObjUav {
+        uintptr_t obj = 0;
+        uintptr_t tmpl = 0;
+        UavFaction faction = UavFaction::None;
+        float radius = 50.0f;
+        uint32_t team = 0;
+        bool isRadialRadar = false;
+        bool isSonar = false;
+        math3d::Vec3 pos{};
+    };
+
+    static uintptr_t s_lastObjMgr = 0;
+    static std::chrono::steady_clock::time_point s_lastScanTime{};
+    static std::unordered_map<uintptr_t, TmplUavCacheEntry> s_tmplCache;
+    static std::unordered_map<uintptr_t, uint32_t> s_sonarInferredTeam;
+    static std::vector<CachedObjUav> s_cachedObjUavs;
+
+    uintptr_t objMgr = 0;
+    if (!safemem::SafeRead<uintptr_t>(bf2142Base + 0x685220, objMgr) ||
+        !safemem::IsReadableRange(objMgr, 0xB8)) {
+        s_cachedObjUavs.clear();
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool mgrChanged = (objMgr != s_lastObjMgr);
+    if (mgrChanged) {
+        s_lastObjMgr = objMgr;
+        s_tmplCache.clear();
+        s_sonarInferredTeam.clear();
+        s_cachedObjUavs.clear();
+    }
+
+    const float elapsedMs = std::chrono::duration<float, std::milli>(now - s_lastScanTime).count();
+    if (mgrChanged || s_lastScanTime.time_since_epoch().count() == 0 || elapsedMs >= 200.0f) {
+        s_lastScanTime = now;
+        s_cachedObjUavs.clear();
+
+        uintptr_t mapHead = 0;
+        uint32_t mapSize = 0;
+        safemem::SafeRead<uintptr_t>(objMgr + 0xAC, mapHead);
+        safemem::SafeRead<uint32_t>(objMgr + 0xB0, mapSize);
+
+        if (safemem::IsReadableRange(mapHead, 0x18) && mapSize > 0 && mapSize < 65536) {
+            uint32_t euTeam = 2;
+            uint32_t pacTeam = 1;
+            InferFactionTeams(players, euTeam, pacTeam);
+
+            uintptr_t root = 0;
+            safemem::SafeRead<uintptr_t>(mapHead + 0x04, root);
+            std::vector<uintptr_t> stack;
+            stack.reserve(64);
+            if (root != 0 && root != mapHead) {
+                stack.push_back(root);
+            }
+
+            if (s_tmplCache.size() > 4096) {
+                s_tmplCache.clear();
+            }
+
+            const int maxNodes = static_cast<int>(std::min<uint32_t>(mapSize + 64u, 32768u));
+            int visited = 0;
+            while (!stack.empty() && visited < maxNodes) {
+                const uintptr_t n = stack.back();
+                stack.pop_back();
+                if (n == 0 || n == mapHead || !safemem::IsReadableRange(n, 0x18)) {
+                    continue;
+                }
+                uint8_t isNil = 1;
+                safemem::SafeRead<uint8_t>(n + 0x15, isNil);
+                if (isNil != 0) {
+                    continue;
+                }
+                ++visited;
+
+                uintptr_t left = 0, right = 0, obj = 0;
+                safemem::SafeRead<uintptr_t>(n + 0x00, left);
+                safemem::SafeRead<uintptr_t>(n + 0x08, right);
+                safemem::SafeRead<uintptr_t>(n + 0x10, obj);
+                if (right != 0 && right != mapHead) stack.push_back(right);
+                if (left != 0 && left != mapHead) stack.push_back(left);
+
+                if (!safemem::IsReadableRange(obj, 0x30)) {
+                    continue;
+                }
+                uint8_t objFlags = 0;
+                safemem::SafeRead<uint8_t>(obj + game::offsets::kObjectFlags, objFlags);
+                if ((objFlags & game::offsets::kObjectFlagDead) != 0) {
+                    continue;
+                }
+                uintptr_t tmpl = 0;
+                if (!safemem::SafeRead<uintptr_t>(obj + 0x24, tmpl) || tmpl < safemem::kMinUserAddr) {
+                    continue;
+                }
+
+                auto it = s_tmplCache.find(tmpl);
+                if (it == s_tmplCache.end()) {
+                    TmplUavCacheEntry entry{};
+                    if (safemem::IsReadableRange(tmpl, 0x48)) {
+                        const std::string tName = ReadObjectTemplateNameSafe(tmpl);
+                        entry.faction = ClassifyCommanderUavTemplateName(tName);
+                        if (entry.faction != UavFaction::None) {
+                            entry.isUav = true;
+                        }
+                        if (IsDeployedSonarTemplateName(tName)) {
+                            entry.isSonar = true;
+                            entry.radius = 25.0f;
+                        }
+                        if (safemem::IsReadableRange(tmpl, 0x2A8)) {
+                            uint32_t vehType = 0;
+                            float rawRad = 0.0f;
+                            if (safemem::SafeRead<uint32_t>(tmpl + 0x29C, vehType) && vehType == 7) {
+                                entry.isUav = true;
+                            }
+                            if (entry.isUav && safemem::SafeRead<float>(tmpl + 0x2A0, rawRad) &&
+                                std::isfinite(rawRad) && rawRad > 1.0f && rawRad <= 250.0f) {
+                                entry.radius = rawRad;
+                            }
+                        }
+                        if (!entry.isUav && !entry.isSonar) {
+                            bool radial = false;
+                            int32_t radMeters = 0;
+                            if (ReadObjectAbilityRadarSafe(bf2142Base, tmpl, radial, radMeters) && radial) {
+                                entry.isRadialRadar = true;
+                                entry.radius = (radMeters >= 5 && radMeters <= 250)
+                                                   ? static_cast<float>(radMeters)
+                                                   : 30.0f;
+                            }
+                        }
+                    }
+                    it = s_tmplCache.emplace(tmpl, entry).first;
+                }
+
+                if (!it->second.isUav && !it->second.isRadialRadar && !it->second.isSonar) {
+                    continue;
+                }
+
+                math3d::Vec3 pos{};
+                if (!ReadObjectWorldPosSafe(obj, pos)) {
+                    continue;
+                }
+                uint32_t team = ReadObjectTeamSafe(bf2142Base, obj);
+                if (team == 0) {
+                    if (it->second.faction == UavFaction::EU) {
+                        team = euTeam;
+                    } else if (it->second.faction == UavFaction::PAC) {
+                        team = pacTeam;
+                    } else if (it->second.isSonar) {
+                        // Infer team once from nearest alive player within 15m when first seen; fallback 0 (neutral)
+                        auto sit = s_sonarInferredTeam.find(obj);
+                        if (sit == s_sonarInferredTeam.end()) {
+                            const uint32_t inferred = InferTeamFromNearestPlayer(players, pos, 15.0f);
+                            if (s_sonarInferredTeam.size() > 256) s_sonarInferredTeam.clear();
+                            sit = s_sonarInferredTeam.emplace(obj, inferred).first;
+                        }
+                        team = sit->second;
+                    }
+                }
+                s_cachedObjUavs.push_back(CachedObjUav{
+                    obj, tmpl, it->second.faction, it->second.radius, team,
+                    it->second.isRadialRadar, it->second.isSonar, pos
+                });
+            }
+        }
+    } else {
+        // Between scans, refresh live world position of already-found UAV objects at full frame rate
+        for (auto it = s_cachedObjUavs.begin(); it != s_cachedObjUavs.end();) {
+            uint8_t objFlags = 0;
+            uintptr_t curTmpl = 0;
+            math3d::Vec3 pos{};
+            if (!safemem::IsReadableRange(it->obj, 0x30) ||
+                !safemem::SafeRead<uint8_t>(it->obj + game::offsets::kObjectFlags, objFlags) ||
+                (objFlags & game::offsets::kObjectFlagDead) != 0 ||
+                !safemem::SafeRead<uintptr_t>(it->obj + 0x24, curTmpl) ||
+                curTmpl != it->tmpl ||
+                !ReadObjectWorldPosSafe(it->obj, pos)) {
+                it = s_cachedObjUavs.erase(it);
+                continue;
+            }
+            it->pos = pos;
+            ++it;
+        }
+    }
+
+    for (const auto& u : s_cachedObjUavs) {
+        appendUnique(ActiveUavZone{u.obj, u.pos, u.radius, u.team, u.isRadialRadar, u.isSonar});
+    }
+}
+
+struct IntelLosCacheEntry {
+    bool visible = false;
+    std::string source;
+    std::chrono::steady_clock::time_point lastCheck{};
+};
+
+struct IntelEnemyTrack {
+    bool wasDetected = false;
+    std::chrono::steady_clock::time_point lastEventTime{};
+};
+
+static std::string FormatWallClockHMS() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_s(&tmBuf, &now);
+    char ts[16] = {};
+    std::strftime(ts, sizeof(ts), "[%H:%M:%S]", &tmBuf);
+    return std::string(ts);
+}
+
+static bool IsEnemyVisibleToTeamCached(
+    const FrameSnapshot& snap,
+    const game::PlayerInfo& enemy,
+    const std::vector<const game::PlayerInfo*>& allies,
+    bool hasRayCtx,
+    const raycast::EngineContext& rayCtx,
+    std::string& outSource) {
+    static std::unordered_map<int32_t, IntelLosCacheEntry> s_intelLosCache;
+    static int32_t s_lastWatchedTeam = -1;
+
+    const int32_t curTeam = snap.targetPlayer ? static_cast<int32_t>(snap.targetPlayer->team) : 1;
+    if (curTeam != s_lastWatchedTeam) {
+        s_intelLosCache.clear();
+        s_lastWatchedTeam = curTeam;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    auto& entry = s_intelLosCache[enemy.id];
+    const float ageMs = (entry.lastCheck.time_since_epoch().count() == 0)
+                            ? 9999.0f
+                            : std::chrono::duration<float, std::milli>(now - entry.lastCheck).count();
+    if (ageMs < 100.0f) { // ~10 Hz throttle per enemy
+        if (entry.visible) {
+            outSource = entry.source;
+        }
+        return entry.visible;
+    }
+    entry.lastCheck = now;
+
+    if (!hasRayCtx) {
+        entry.visible = false;
+        entry.source.clear();
+        return false;
+    }
+
+    // Target aim point on enemy: chest/upper-torso or head
+    math3d::Vec3 enemyPt = enemy.hasWorldPos
+                               ? math3d::Vec3{enemy.worldPos.x, enemy.worldPos.y + 0.35f, enemy.worldPos.z}
+                               : (enemy.hasPose ? enemy.eyePos : enemy.headPos);
+
+    auto checkObserver = [&](const game::PlayerInfo& obs, float maxDist) -> bool {
+        if (!obs.isAlive || (!obs.hasPose && !obs.hasWorldPos)) {
+            return false;
+        }
+        const math3d::Vec3 obsEye = obs.hasPose
+                                        ? obs.eyePos
+                                        : math3d::Vec3{obs.worldPos.x, obs.worldPos.y + 0.45f, obs.worldPos.z};
+        const float dist = math3d::Vec3Dist(obsEye, enemyPt);
+        if (dist <= 0.4f) {
+            return true;
+        }
+        if (dist > maxDist) {
+            return false;
+        }
+        raycast::RayFilter rf{};
+        rf.mask = raycast::kCollisionMaskSolid;
+        rf.ignoreA0 = obs.soldierPtr;
+        rf.ignoreA1 = obs.controlledPtr;
+        rf.ignoreB0 = enemy.soldierPtr;
+        rf.ignoreB1 = enemy.controlledPtr;
+        return raycast::CheckLineOfSight(rayCtx, obsEye, enemyPt, rf) == raycast::VisResult::Visible;
+    };
+
+    // 1. Direct LOS from watched target (up to 200m)
+    if (snap.targetPlayer && checkObserver(*snap.targetPlayer, 200.0f)) {
+        entry.visible = true;
+        entry.source = "Target";
+        outSource = entry.source;
+        return true;
+    }
+
+    // 2. Direct LOS from nearest alive teammates within 150m (up to 6 closest to keep FPS high)
+    struct AllyCandidate {
+        const game::PlayerInfo* p;
+        float distSq;
+    };
+    AllyCandidate cands[32];
+    size_t nCands = 0;
+    constexpr float kMaxAllyRangeSq = 150.0f * 150.0f;
+    for (const auto* ally : allies) {
+        if (!ally || (snap.targetPlayer && ally->id == snap.targetPlayer->id)) {
+            continue;
+        }
+        const math3d::Vec3 aPos = ally->hasWorldPos ? ally->worldPos : ally->eyePos;
+        const float dx = aPos.x - enemyPt.x;
+        const float dy = aPos.y - enemyPt.y;
+        const float dz = aPos.z - enemyPt.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= kMaxAllyRangeSq && nCands < 32) {
+            cands[nCands++] = AllyCandidate{ally, d2};
+        }
+    }
+    const size_t checkLimit = std::min<size_t>(nCands, 6);
+    if (checkLimit > 1) {
+        std::partial_sort(cands, cands + checkLimit, cands + nCands,
+                          [](const AllyCandidate& a, const AllyCandidate& b) { return a.distSq < b.distSq; });
+    }
+    for (size_t i = 0; i < checkLimit; ++i) {
+        if (checkObserver(*cands[i].p, 150.0f)) {
+            entry.visible = true;
+            entry.source = cands[i].p->name.empty() ? "Ally" : TruncateUTF8(cands[i].p->name, 14);
+            outSource = entry.source;
+            return true;
+        }
+    }
+
+    entry.visible = false;
+    entry.source.clear();
+    return false;
 }
 
 void DrawRadarContents(
     ImDrawList* dl,
-    const OverlaySettings& cfg,
+    OverlaySettings& cfg,
     const FrameSnapshot& snap,
     float rx0, float ry0, float radarSize, float scale,
     bool hoveredOrDragging) {
@@ -714,19 +1247,11 @@ void DrawRadarContents(
     const float ry1 = ry0 + radarSize;
     const float rcx = rx0 + radarSize * 0.5f;
     const float rcy = ry0 + radarSize * 0.5f;
+    const float rAlpha = math3d::ClampF32(cfg.radarOpacity, 0.25f, 1.0f);
 
-    // Background & grid
-    dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1), IM_COL32(14, 18, 24, 215), 3.0f);
-    dl->AddLine(ImVec2(rx0 + 1.0f, rcy), ImVec2(rx1 - 1.0f, rcy), IM_COL32(42, 54, 70, 200), 1.0f);
-    dl->AddLine(ImVec2(rcx, ry0 + 1.0f), ImVec2(rcx, ry1 - 1.0f), IM_COL32(42, 54, 70, 200), 1.0f);
-
-    // 90 deg FOV guide lines
-    const float coneLen = radarSize * 0.42f * 0.70710678f;
-    dl->AddLine(ImVec2(rcx, rcy), ImVec2(rcx - coneLen, rcy - coneLen), IM_COL32(130, 115, 45, 190), 1.0f);
-    dl->AddLine(ImVec2(rcx, rcy), ImVec2(rcx + coneLen, rcy - coneLen), IM_COL32(130, 115, 45, 190), 1.0f);
-
-    const ImU32 borderCol = hoveredOrDragging ? IM_COL32(255, 220, 80, 250) : IM_COL32(68, 86, 110, 235);
-    dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), borderCol, 3.0f, 0, 1.0f);
+    // Base dark background (fallback when minimap texture is unavailable or outside map bounds)
+    dl->AddRectFilled(ImVec2(rx0, ry0), ImVec2(rx1, ry1),
+                      IM_COL32(14, 18, 24, static_cast<int>(215.0f * rAlpha)), 3.0f);
 
     // Determine radar center in world (X, Z) ground plane (Y is vertical altitude in Refractor 2)
     math3d::Vec3 centerPos{};
@@ -767,12 +1292,63 @@ void DrawRadarContents(
     const float rightZ = -fwdX;
 
     const float dotR = std::max(2.5f, std::round(3.0f * scale));
+    constexpr float kRadarRange = 160.0f;
+    const float pad = dotR + 3.0f;
+    const float usableHalf = radarSize * 0.5f - pad;
+
+    // Render native BF2142 ingameMap.dds texture underneath grid, UAV rings, and player dots.
+    // Projecting the 4 playable map world corners (NW, NE, SE, SW) with the exact same radar basis
+    // guarantees 1:1 alignment with dots/UAVs in both ALL and VIEW modes with zero UV wrap artifacts.
+#ifdef DEMO_ONLY_BUILD
+    const bool allowMinimapTex = snap.demoState.demoActive;
+#else
+    const bool allowMinimapTex = true;
+#endif
+    if (allowMinimapTex && hasCenter && snap.minimapTex != nullptr) {
+        auto worldToRadarPx = [&](float wx, float wz) -> ImVec2 {
+            const float dx = wx - centerPos.x;
+            const float dz = wz - centerPos.z;
+            const float lr = dx * rightX + dz * rightZ;
+            const float lf = dx * fwdX + dz * fwdZ;
+            return ImVec2(rcx + (lr / kRadarRange) * usableHalf,
+                          rcy - (lf / kRadarRange) * usableHalf);
+        };
+        const auto& b = snap.minimapBounds;
+        // BF2142 verified UV mapping (0x0077EFD8..0x0077F073): +X -> +U, +Z (North) -> -V (top)
+        const ImVec2 pNW = worldToRadarPx(b.minX, b.maxZ); // UV (0, 0)
+        const ImVec2 pNE = worldToRadarPx(b.maxX, b.maxZ); // UV (1, 0)
+        const ImVec2 pSE = worldToRadarPx(b.maxX, b.minZ); // UV (1, 1)
+        const ImVec2 pSW = worldToRadarPx(b.minX, b.minZ); // UV (0, 1)
+
+        dl->PushClipRect(ImVec2(rx0 + 1.0f, ry0 + 1.0f), ImVec2(rx1 - 1.0f, ry1 - 1.0f), true);
+        dl->AddImageQuad(reinterpret_cast<ImTextureID>(snap.minimapTex),
+                         pNW, pNE, pSE, pSW,
+                         ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.0f),
+                         ImVec2(1.0f, 1.0f), ImVec2(0.0f, 1.0f),
+                         IM_COL32(205, 215, 225, static_cast<int>(225.0f * rAlpha)));
+        dl->PopClipRect();
+    }
+
+    // Subtle crosshair grid & 90 deg FOV guide lines over the map
+    const ImU32 gridCol = (snap.minimapTex != nullptr)
+                              ? IM_COL32(200, 220, 240, static_cast<int>(65.0f * rAlpha))
+                              : IM_COL32(42, 54, 70, static_cast<int>(200.0f * rAlpha));
+    dl->AddLine(ImVec2(rx0 + 1.0f, rcy), ImVec2(rx1 - 1.0f, rcy), gridCol, 1.0f);
+    dl->AddLine(ImVec2(rcx, ry0 + 1.0f), ImVec2(rcx, ry1 - 1.0f), gridCol, 1.0f);
+
+    const float coneLen = radarSize * 0.42f * 0.70710678f;
+    const int coneAlpha = static_cast<int>(145.0f * rAlpha);
+    dl->AddLine(ImVec2(rcx, rcy), ImVec2(rcx - coneLen, rcy - coneLen), IM_COL32(220, 200, 90, coneAlpha), 1.0f);
+    dl->AddLine(ImVec2(rcx, rcy), ImVec2(rcx + coneLen, rcy - coneLen), IM_COL32(220, 200, 90, coneAlpha), 1.0f);
+
+    const ImU32 borderCol = hoveredOrDragging
+                                ? IM_COL32(255, 220, 80, 250)
+                                : IM_COL32(68, 86, 110, static_cast<int>(235.0f * rAlpha));
+    dl->AddRect(ImVec2(rx0, ry0), ImVec2(rx1, ry1), borderCol, 3.0f, 0, 1.0f);
+
     if (hasCenter) {
-        constexpr float kRadarRange = 160.0f;
         constexpr float kViewRange = 100.0f;
         const float cosHalfCone = std::cos(55.0f * kPi / 180.0f);
-        const float pad = dotR + 3.0f;
-        const float usableHalf = radarSize * 0.5f - pad;
 
         const bool drawEnemyCones = snap.demoState.demoActive;
         const bool hasTargetForAimCheck = drawEnemyCones && snap.targetPlayer && snap.targetPlayer->isAlive &&
@@ -788,10 +1364,17 @@ void DrawRadarContents(
 #else
         const bool allowUavRings = true;
 #endif
+        const bool intelMode = (cfg.radarMode == 2);
+        std::vector<ActiveUavZone> uavZones;
         if (allowUavRings && snap.bf2142Base != 0) {
-            std::vector<ActiveUavZone> uavZones;
-            ReadActiveUAVs(snap.bf2142Base, uavZones);
+            ReadActiveUAVs(snap.bf2142Base, snap.players, uavZones);
             for (const auto& uav : uavZones) {
+                const bool uavNeutral = (uav.team == 0);
+                const bool uavIsAlly = !uavNeutral && (snap.targetPlayer ? (uav.team == snap.targetPlayer->team) : (uav.team == 1));
+                const bool allowInIntel = uavIsAlly || (uav.isSonar && uavNeutral);
+                if (intelMode && !allowInIntel) {
+                    continue; // In Intel mode, only show friendly UAV/radar or friendly/neutral deployed sonars
+                }
                 const float udx = uav.pos.x - centerPos.x;
                 const float udz = uav.pos.z - centerPos.z;
                 const float uLocalRight = udx * rightX + udz * rightZ;
@@ -803,19 +1386,64 @@ void DrawRadarContents(
                 if (ux + radPx < rx0 || ux - radPx > rx1 || uy + radPx < ry0 || uy - radPx > ry1) {
                     continue;
                 }
-                const bool uavIsAlly = snap.targetPlayer ? (uav.team == snap.targetPlayer->team) : (uav.team == 1);
-                const ImU32 fillCol = uavIsAlly ? IM_COL32(65, 175, 255, 28) : IM_COL32(255, 85, 70, 28);
-                const ImU32 ringCol = uavIsAlly ? IM_COL32(80, 195, 255, 180) : IM_COL32(255, 105, 85, 180);
-                const ImU32 lblCol = uavIsAlly ? IM_COL32(130, 220, 255, 220) : IM_COL32(255, 145, 125, 220);
+                ImU32 fillCol = 0, ringCol = 0, lblCol = 0;
+                if (uav.isSonar) {
+                    if (uavNeutral) {
+                        fillCol = IM_COL32(255, 200, 65, 28);
+                        ringCol = IM_COL32(255, 215, 85, 185);
+                        lblCol = IM_COL32(255, 230, 125, 225);
+                    } else if (uavIsAlly) {
+                        fillCol = IM_COL32(60, 225, 210, 28);
+                        ringCol = IM_COL32(85, 240, 225, 185);
+                        lblCol = IM_COL32(140, 250, 240, 225);
+                    } else {
+                        fillCol = IM_COL32(255, 110, 75, 24);
+                        ringCol = IM_COL32(255, 125, 85, 175);
+                        lblCol = IM_COL32(255, 160, 130, 220);
+                    }
+                } else {
+                    fillCol = uavIsAlly ? IM_COL32(65, 175, 255, 28) : IM_COL32(255, 85, 70, 28);
+                    ringCol = uavIsAlly ? IM_COL32(80, 195, 255, 180) : IM_COL32(255, 105, 85, 180);
+                    lblCol = uavIsAlly ? IM_COL32(130, 220, 255, 220) : IM_COL32(255, 145, 125, 220);
+                }
 
                 dl->AddCircleFilled(ImVec2(ux, uy), radPx, fillCol, 32);
                 dl->AddCircle(ImVec2(ux, uy), radPx, ringCol, 32, 1.3f);
                 if (ux >= rx0 + 4.0f && ux <= rx1 - 4.0f && uy >= ry0 + 4.0f && uy <= ry1 - 4.0f) {
                     dl->AddCircleFilled(ImVec2(ux, uy), 2.0f, ringCol);
-                    AddTextShadow(dl, ImVec2(ux + 4.0f, uy - 7.0f), lblCol, "UAV");
+                    const char* zoneLbl = uav.isSonar ? "SONAR" : (uav.isRadialRadar ? "RADAR" : "UAV");
+                    AddTextShadow(dl, ImVec2(ux + 4.0f, uy - 7.0f), lblCol, zoneLbl);
                 }
             }
         }
+
+        // Pre-collect alive teammates & raycast context once per frame for Intel mode
+        std::vector<const game::PlayerInfo*> intelAllies;
+        raycast::EngineContext intelRayCtx{};
+        bool hasIntelRayCtx = false;
+        if (intelMode && allowUavRings) {
+            intelAllies.reserve(24);
+            for (const auto& cand : snap.players.alivePlayers) {
+                const bool candAlly = snap.targetPlayer ? (cand.team == snap.targetPlayer->team) : (cand.team == 1);
+                if (candAlly && (cand.hasWorldPos || cand.hasPose)) {
+                    intelAllies.push_back(&cand);
+                }
+            }
+            if (snap.bf2142Base != 0 && !raycast::IsDisabledByFault()) {
+                hasIntelRayCtx = raycast::ResolveContext(snap.bf2142Base, intelRayCtx);
+            }
+        }
+
+        // Per-enemy hidden -> detected tracker for Intel Spot Feed (5s per-enemy cooldown)
+        static std::unordered_map<int32_t, IntelEnemyTrack> s_intelTrack;
+        static int32_t s_lastIntelTeam = -1;
+        const int32_t watchedTeam = snap.targetPlayer ? static_cast<int32_t>(snap.targetPlayer->team) : 1;
+        if (!intelMode || !snap.demoState.demoActive || watchedTeam != s_lastIntelTeam) {
+            s_intelTrack.clear();
+            cfg.intelFeed.clear();
+            s_lastIntelTeam = watchedTeam;
+        }
+        const auto nowTp = std::chrono::steady_clock::now();
 
         for (const auto& p : snap.players.alivePlayers) {
             if (!p.hasWorldPos && !p.hasPose) {
@@ -839,6 +1467,61 @@ void DrawRadarContents(
                 const bool inRange = (dist2D <= kViewRange);
                 const bool inCone = (dist2D > 0.01f) && ((localFwd / dist2D) >= cosHalfCone);
                 if (!inRange && !inCone) {
+                    continue;
+                }
+            } else if (intelMode && !isAlly) {
+                // Show enemy in Intel mode ONLY if inside a friendly UAV/radar zone OR visible via team LOS
+                bool detected = false;
+                bool detectedByUavOrRadar = false;
+                std::string spotSource;
+                for (const auto& uav : uavZones) {
+                    const bool uavNeutral = (uav.team == 0);
+                    const bool uavIsAlly = !uavNeutral && (snap.targetPlayer ? (uav.team == snap.targetPlayer->team) : (uav.team == 1));
+                    if (!uavIsAlly && !(uav.isSonar && uavNeutral)) continue;
+                    const float ux = pPos.x - uav.pos.x;
+                    const float uz = pPos.z - uav.pos.z;
+                    if ((ux * ux + uz * uz) <= (uav.radius * uav.radius)) {
+                        detected = true;
+                        detectedByUavOrRadar = true;
+                        spotSource = uav.isSonar ? "Sonar" : (uav.isRadialRadar ? "Radar" : "UAV");
+                        break;
+                    }
+                }
+                if (!detected) {
+                    detected = IsEnemyVisibleToTeamCached(snap, p, intelAllies, hasIntelRayCtx, intelRayCtx, spotSource);
+                }
+
+                if (snap.demoState.demoActive) {
+                    auto& tr = s_intelTrack[p.id];
+                    if (detected && !tr.wasDetected) {
+                        const float cdSec = (tr.lastEventTime.time_since_epoch().count() == 0)
+                                                ? 999.0f
+                                                : std::chrono::duration<float>(nowTp - tr.lastEventTime).count();
+                        if (cdSec >= 5.0f) {
+                            IntelSpotEvent ev{};
+                            ev.timestamp = FormatWallClockHMS();
+                            ev.source = spotSource.empty() ? "LOS" : spotSource;
+                            if (detectedByUavOrRadar) {
+                                if (spotSource == "Sonar") ev.tag = "[SONAR]";
+                                else if (spotSource == "Radar") ev.tag = "[RADAR]";
+                                else ev.tag = "[UAV]";
+                            } else {
+                                ev.tag = "[LOS]";
+                            }
+                            ev.enemyName = p.name.empty() ? ("ID " + std::to_string(p.id)) : TruncateUTF8(p.name, 14);
+                            ev.isUavOrRadar = detectedByUavOrRadar;
+                            ev.time = nowTp;
+                            cfg.intelFeed.insert(cfg.intelFeed.begin(), std::move(ev));
+                            if (cfg.intelFeed.size() > 5) {
+                                cfg.intelFeed.resize(5);
+                            }
+                            tr.lastEventTime = nowTp;
+                        }
+                    }
+                    tr.wasDetected = detected;
+                }
+
+                if (!detected) {
                     continue;
                 }
             }
@@ -932,33 +1615,99 @@ void DrawRadarContents(
     dl->AddCircleFilled(ImVec2(rcx, rcy), dotR + 1.0f, IM_COL32(255, 225, 50, 255));
     dl->AddCircle(ImVec2(rcx, rcy), dotR + 1.0f, IM_COL32(0, 0, 0, 220), 0, 1.0f);
 
-    const char* tag = cfg.scoreboardOpen
-                          ? ((cfg.radarMode == 1) ? "VIEW [Drag]" : "ALL [Drag]")
-                          : ((cfg.radarMode == 1) ? "VIEW" : "ALL");
+    const char* baseTag = (cfg.radarMode == 1) ? "VIEW" : ((cfg.radarMode == 2) ? "INTEL" : "ALL");
+    char tagBuf[32];
+    std::snprintf(tagBuf, sizeof(tagBuf), cfg.scoreboardOpen ? "%s [Drag]" : "%s", baseTag);
     AddTextShadow(dl, ImVec2(rx0 + 6.0f, ry0 + 4.0f),
                   hoveredOrDragging ? IM_COL32(255, 230, 110, 250) : IM_COL32(155, 175, 195, 230),
-                  tag);
+                  tagBuf);
+}
+
+static void RenderIntelSpotFeed(ImDrawList* dl, OverlaySettings& cfg, const FrameSnapshot& snap, float rx0, float ry1, float radarSize) {
+    if (cfg.radarMode != 2 || !snap.demoState.demoActive || cfg.intelFeed.empty()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    // Prune expired entries (> 4.5s)
+    while (!cfg.intelFeed.empty()) {
+        const float age = std::chrono::duration<float>(now - cfg.intelFeed.back().time).count();
+        if (age > 4.5f) {
+            cfg.intelFeed.pop_back();
+        } else {
+            break;
+        }
+    }
+    if (cfg.intelFeed.empty()) {
+        return;
+    }
+
+    const float rowH = ImGui::GetTextLineHeight() + 4.0f;
+    float y = ry1 + 6.0f;
+    const float rx1 = rx0 + radarSize;
+
+    // Compact header above the Intel Spot Feed
+    static const char* kIntelHdr = "INTEL SPOT (LOS / UAV / SONAR)";
+    const ImVec2 hdrSz = ImGui::CalcTextSize(kIntelHdr);
+    const float hdrW = std::max(radarSize, hdrSz.x + 12.0f);
+    const float hdrX0 = std::max(4.0f, rx1 - hdrW);
+    const float hdrH = ImGui::GetTextLineHeight() + 4.0f;
+    dl->AddRectFilled(ImVec2(hdrX0, y), ImVec2(hdrX0 + hdrW, y + hdrH), IM_COL32(18, 25, 34, 215), 3.0f);
+    dl->AddRect(ImVec2(hdrX0, y), ImVec2(hdrX0 + hdrW, y + hdrH), IM_COL32(75, 105, 138, 220), 3.0f, 0, 1.0f);
+    AddTextShadow(dl, ImVec2(hdrX0 + 6.0f, y + 2.0f), IM_COL32(140, 215, 255, 240), kIntelHdr);
+    y += hdrH + 3.0f;
+
+    for (const auto& ev : cfg.intelFeed) {
+        const float age = std::chrono::duration<float>(now - ev.time).count();
+        if (age > 4.5f) continue;
+        float alpha = 1.0f;
+        if (age > 3.2f) {
+            alpha = std::max(0.0f, 1.0f - (age - 3.2f) / 1.3f);
+        }
+        const int aBg = static_cast<int>(195.0f * alpha);
+        const int aTxt = static_cast<int>(250.0f * alpha);
+        const int aAcc = static_cast<int>(235.0f * alpha);
+        if (aTxt <= 4) continue;
+
+        char line[180] = {};
+        const char* tagStr = ev.tag.empty() ? (ev.isUavOrRadar ? "[UAV]" : "[LOS]") : ev.tag.c_str();
+        std::snprintf(line, sizeof(line), "%s %s -> %s %s",
+                      ev.timestamp.c_str(), ev.source.c_str(), ev.enemyName.c_str(), tagStr);
+        const ImVec2 sz = ImGui::CalcTextSize(line);
+        const float padX = 6.0f;
+        const float pillW = sz.x + padX * 2.0f + 3.0f;
+        const float x0 = std::max(4.0f, rx1 - pillW);
+
+        const ImU32 accCol = ev.isUavOrRadar ? IM_COL32(85, 205, 255, aAcc) : IM_COL32(255, 205, 70, aAcc);
+        const ImU32 txtCol = ev.isUavOrRadar ? IM_COL32(190, 235, 255, aTxt) : IM_COL32(245, 235, 195, aTxt);
+
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + pillW, y + rowH), IM_COL32(14, 18, 24, aBg), 3.0f);
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3.0f, y + rowH), accCol, 2.0f);
+        dl->AddRect(ImVec2(x0, y), ImVec2(x0 + pillW, y + rowH), IM_COL32(60, 78, 100, aBg), 3.0f, 0, 1.0f);
+        AddTextShadow(dl, ImVec2(x0 + padX + 2.0f, y + 2.0f), txtCol, line);
+
+        y += rowH + 2.0f;
+        if (y + rowH > snap.screenH - 10.0f) {
+            break;
+        }
+    }
 }
 
 void RenderRadar(ImDrawList* bgDl, OverlaySettings& cfg, const FrameSnapshot& snap) {
-    if (cfg.radarMode >= 2) {
+    if (cfg.radarMode >= 3) {
         return;
     }
 
     const float scale = math3d::ClampF32(snap.screenH / 720.0f, 0.8f, 2.2f);
-    const float radarSize = std::round(190.0f * scale);
-    const float margin = std::round(10.0f * scale);
+    const float userScale = math3d::ClampF32(cfg.radarScale, 0.70f, 1.50f);
+    const float radarSize = std::round(190.0f * scale * userScale);
+    const float margin = 12.0f;
     if (snap.screenW < radarSize + margin * 2.0f || snap.screenH < radarSize + margin * 2.0f) {
         return;
     }
 
-    // Default position sits to the left of BF2142's native top-right minimap (~235px * scale)
-    const float nativeMinimapReserve = std::round(235.0f * scale);
-    float rx0 = snap.screenW - nativeMinimapReserve - radarSize - margin;
+    // Default position anchored in the top-right corner (native BF2142 minimap spot)
+    float rx0 = snap.screenW - radarSize - margin;
     float ry0 = margin;
-    if (rx0 < margin) {
-        rx0 = snap.screenW - radarSize - margin;
-    }
 
     if (cfg.radarHasCustomPos) {
         rx0 = cfg.radarPosX;
@@ -967,16 +1716,15 @@ void RenderRadar(ImDrawList* bgDl, OverlaySettings& cfg, const FrameSnapshot& sn
     rx0 = math3d::ClampF32(rx0, 2.0f, std::max(2.0f, snap.screenW - radarSize - 2.0f));
     ry0 = math3d::ClampF32(ry0, 2.0f, std::max(2.0f, snap.screenH - radarSize - 2.0f));
 
-    if (!cfg.scoreboardOpen) {
-        DrawRadarContents(bgDl, cfg, snap, rx0, ry0, radarSize, scale, false);
+    const bool canDrag = cfg.scoreboardOpen || cfg.showMenu;
+    if (!canDrag) {
+        DrawRadarContents(bgDl, cfg, snap, rx0, ry0, radarSize, scale * userScale, false);
+        RenderIntelSpotFeed(bgDl, cfg, snap, rx0, ry0 + radarSize, radarSize);
         return;
     }
 
-    // When Scoreboard (Tab) is open, wrap radar in an interactive frameless drag zone
-    if (ImGui::IsMouseHoveringRect(ImVec2(rx0, ry0), ImVec2(rx0 + radarSize, ry0 + radarSize), false) &&
-        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        ImGui::SetNextWindowFocus();
-    }
+    // When Scoreboard (Tab) or Menu (F1) is open, wrap radar in an interactive frameless drag zone
+    // (NoBringToFrontOnFocus ensures dragging never occludes the Scoreboard/Menu or their [X] close buttons)
     ImGui::SetNextWindowPos(ImVec2(rx0, ry0), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(radarSize, radarSize), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -985,11 +1733,12 @@ void RenderRadar(ImDrawList* bgDl, OverlaySettings& cfg, const FrameSnapshot& sn
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                                    ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBackground |
-                                   ImGuiWindowFlags_NoSavedSettings;
+                                   ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::Begin("##DraggableRadarWin", nullptr, flags)) {
         ImGui::InvisibleButton("##RadarDragHandle", ImVec2(radarSize, radarSize));
         const bool hovered = ImGui::IsItemHovered();
         const bool activeDrag = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
+        static bool s_wasDraggingRadar = false;
         if (activeDrag) {
             const ImVec2 delta = ImGui::GetIO().MouseDelta;
             rx0 = math3d::ClampF32(rx0 + delta.x, 2.0f, std::max(2.0f, snap.screenW - radarSize - 2.0f));
@@ -997,11 +1746,16 @@ void RenderRadar(ImDrawList* bgDl, OverlaySettings& cfg, const FrameSnapshot& sn
             cfg.radarPosX = rx0;
             cfg.radarPosY = ry0;
             cfg.radarHasCustomPos = true;
+            s_wasDraggingRadar = true;
+        } else if (s_wasDraggingRadar) {
+            s_wasDraggingRadar = false;
+            cfg.settingsDirty = true;
         }
-        DrawRadarContents(ImGui::GetWindowDrawList(), cfg, snap, rx0, ry0, radarSize, scale, hovered || activeDrag);
+        DrawRadarContents(ImGui::GetWindowDrawList(), cfg, snap, rx0, ry0, radarSize, scale * userScale, hovered || activeDrag);
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
+    RenderIntelSpotFeed(bgDl, cfg, snap, rx0, ry0 + radarSize, radarSize);
 }
 
 void RenderHUD(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapshot& snap, const aim::AimAnalyzer& analyzer) {
@@ -1011,117 +1765,109 @@ void RenderHUD(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapshot& 
 
     char camTag[32] = "Off";
     if (cfg.povEnabled) {
-        std::snprintf(camTag, sizeof(camTag), cfg.povActive ? "POV(+%.2fm)" : "POV-WAIT(+%.2fm)", cfg.povForwardOffset);
-    } else if (snap.demoState.demoActive) {
+        std::snprintf(camTag, sizeof(camTag), cfg.povActive ? "POV" : "POV-WAIT");
+    } else if (snap.demoState.demoActive || snap.demoState.demoPaused) {
         std::snprintf(camTag, sizeof(camTag), "%s", (snap.demoState.cameraMode != 0) ? "Follow" : "Free");
     }
 
+    const std::string menuKey = KeyNameFromVK(cfg.KeyFor(BindAction::MenuToggle));
+    char speedTag[24] = {};
+    if ((snap.demoState.demoActive || snap.demoState.demoPaused) && snap.demoState.hasPlaybackSpeed) {
+        if (snap.demoState.demoPaused) {
+            std::snprintf(speedTag, sizeof(speedTag), " | PAUSED");
+        } else if (std::fabs(snap.demoState.playbackSpeed - 1.0f) > 0.03f) {
+            std::snprintf(speedTag, sizeof(speedTag), " | %.0f%%", snap.demoState.playbackSpeed * 100.0f);
+        }
+    }
+
     char line1[256] = {};
-    ImU32 line1Col = IM_COL32(255, 255, 255, 255);
+    ImU32 line1Col = IM_COL32(240, 245, 250, 255);
     if (snap.targetPlayer) {
         const auto& tp = *snap.targetPlayer;
         const char* st = "LIVE";
         if (!tp.isAlive || !tp.hasPose) {
-            st = "WAITING RESPAWN";
-            line1Col = IM_COL32(255, 165, 100, 255);
+            st = "WAIT";
+            line1Col = IM_COL32(255, 175, 110, 255);
         } else if (tp.inVehicle) {
             st = "VEH";
             line1Col = IM_COL32(255, 220, 110, 255);
         }
-        char zoomStr[32] = "HIP";
+        char zoomStr[24] = {};
         if (tp.isAlive && tp.zoomFactor >= 0.05f && tp.zoomFactor < 0.95f) {
             const float mag = 1.0f / tp.zoomFactor;
-            std::snprintf(zoomStr, sizeof(zoomStr), "%s %.1fx", (mag >= 3.0f) ? "SCOPE" : "ADS", mag);
+            std::snprintf(zoomStr, sizeof(zoomStr), " | %s %.1fx", (mag >= 3.0f) ? "SCOPE" : "ADS", mag);
             if (!tp.inVehicle) {
-                line1Col = (mag >= 3.0f) ? IM_COL32(255, 190, 75, 255) : IM_COL32(110, 240, 255, 255);
+                line1Col = (mag >= 3.0f) ? IM_COL32(255, 195, 85, 255) : IM_COL32(115, 240, 255, 255);
             }
         }
-        std::snprintf(line1, sizeof(line1), "[%d] %s T%u %s | %d/%d | %s | Cam:%s",
-                      tp.id, tp.name.c_str(), tp.team, st, tp.kills, tp.deaths, zoomStr, camTag);
+        std::snprintf(line1, sizeof(line1), "%s (%s) | %s%s%s | [%s] Menu",
+                      tp.name.c_str(), st, camTag, zoomStr, speedTag, menuKey.c_str());
     } else if (cfg.hasSelectedTarget && !cfg.selectedTargetName.empty()) {
-        line1Col = IM_COL32(255, 165, 100, 255);
-        std::snprintf(line1, sizeof(line1), "[%d] %s [WAITING RESPAWN] | Cam:%s",
-                      cfg.selectedTargetID, cfg.selectedTargetName.c_str(), camTag);
+        line1Col = IM_COL32(255, 175, 110, 255);
+        std::snprintf(line1, sizeof(line1), "%s (WAIT) | %s%s | [%s] Menu",
+                      cfg.selectedTargetName.c_str(), camTag, speedTag, menuKey.c_str());
     } else {
-        std::snprintf(line1, sizeof(line1), "Target: None | Cam:%s", camTag);
+        std::snprintf(line1, sizeof(line1), "No Target | %s%s | [%s] Menu",
+                      camTag, speedTag, menuKey.c_str());
     }
 
+    const bool hasStatusToast = !cfg.statusMsg.empty() && std::chrono::steady_clock::now() < cfg.statusUntil;
     const bool showAim = snap.targetPlayer && snap.targetPlayer->isAlive && snap.targetPlayer->hasPose &&
                          snap.closestEnemy && snap.minAngle <= 12.0f && snap.closestDist <= 120.0f;
 
     char line2[256] = {};
-    ImU32 aimCol = IM_COL32(195, 210, 225, 255);
+    ImU32 line2Col = IM_COL32(195, 210, 225, 255);
+    const bool showLine2 = showAim || hasStatusToast;
     if (showAim) {
-        if (snap.minAngle <= 1.5f) aimCol = IM_COL32(255, 75, 75, 255);
-        else if (snap.minAngle <= 5.0f) aimCol = IM_COL32(255, 230, 50, 255);
+        if (snap.minAngle <= 1.5f) line2Col = IM_COL32(255, 85, 80, 255);
+        else if (snap.minAngle <= 5.0f) line2Col = IM_COL32(255, 230, 70, 255);
 
-        char statsBuf[96] = {};
-        if (analyzer.SnapCount() > 0 || analyzer.LockCount() > 0) {
-            std::snprintf(statsBuf, sizeof(statsBuf), " | Snaps:%d Locks:%d", analyzer.SnapCount(), analyzer.LockCount());
-        }
         char lockBuf[48] = {};
         if (analyzer.IsLocking() && (analyzer.CurrentLockDuration() >= 0.1f || snap.minAngle <= 1.5f)) {
             std::snprintf(lockBuf, sizeof(lockBuf), " [LOCK %.1fs]", analyzer.CurrentLockDuration());
         }
-        std::snprintf(line2, sizeof(line2), "Aim -> %s %.1f deg (%.0fm)%s%s",
-                      snap.closestEnemy->name.c_str(), snap.minAngle, snap.closestDist, statsBuf, lockBuf);
-    }
-
-    static const char* kLaserNames[] = {"Beam", "Dot", "Off"};
-    static const char* kRadarNames[] = {"All", "View", "Off"};
-    const char* lName = (cfg.laserMode >= 0 && cfg.laserMode < 3) ? kLaserNames[cfg.laserMode] : "Off";
-    const char* rName = (cfg.radarMode >= 0 && cfg.radarMode < 3) ? kRadarNames[cfg.radarMode] : "Off";
-
-    char povStr[32] = "OFF";
-    if (cfg.povEnabled) {
-        std::snprintf(povStr, sizeof(povStr), "ON(+%.2fm)", cfg.povForwardOffset);
-    }
-
-    static const char* kEspNames[] = {"Skeleton", "Box", "Both", "Off"};
-    const char* espName = (cfg.espMode >= 0 && cfg.espMode < 4) ? kEspNames[cfg.espMode] : "Off";
-
-    char line3[256] = {};
-#ifdef DEMO_ONLY_BUILD
-    std::snprintf(line3, sizeof(line3), "ESP:%s[F4] | POV:%s | Laser:%s(%.0fm) | Radar:%s | Telem:%s[F3] | [F1] Справка",
-                  espName, povStr, lName, cfg.laserLength, rName, cfg.showTelemetry ? "ON" : "OFF");
-#else
-    std::snprintf(line3, sizeof(line3), "ESP:%s[F4] | POV:%s | Laser:%s(%.0fm) | Radar:%s | Telem:%s[F3] | [F1] Справка [F10] Diag",
-                  espName, povStr, lName, cfg.laserLength, rName, cfg.showTelemetry ? "ON" : "OFF");
-#endif
-
-    if (!cfg.statusMsg.empty() && std::chrono::steady_clock::now() < cfg.statusUntil) {
-        std::string tmp = std::string(line3) + " [" + cfg.statusMsg + "]";
-        std::snprintf(line3, sizeof(line3), "%s", tmp.c_str());
+        if (hasStatusToast) {
+            std::snprintf(line2, sizeof(line2), "Aim -> %s %.1f deg (%.0fm)%s | %s",
+                          snap.closestEnemy->name.c_str(), snap.minAngle, snap.closestDist,
+                          lockBuf, cfg.statusMsg.c_str());
+        } else {
+            std::snprintf(line2, sizeof(line2), "Aim -> %s %.1f deg (%.0fm)%s",
+                          snap.closestEnemy->name.c_str(), snap.minAngle, snap.closestDist, lockBuf);
+        }
+    } else if (hasStatusToast) {
+        line2Col = IM_COL32(140, 225, 255, 250);
+        std::snprintf(line2, sizeof(line2), "%s", cfg.statusMsg.c_str());
     }
 
     static const char* kWatermark = "demoanal by pauk";
     const ImVec2 szBrand = ImGui::CalcTextSize(kWatermark);
     const ImVec2 sz1 = ImGui::CalcTextSize(line1);
-    const ImVec2 sz2 = showAim ? ImGui::CalcTextSize(line2) : ImVec2(0, 0);
-    const ImVec2 sz3 = ImGui::CalcTextSize(line3);
-    const float row1W = sz1.x + 18.0f + szBrand.x;
-    const float maxW = std::max({row1W, sz2.x, sz3.x, 250.0f});
-    const float rowH = ImGui::GetTextLineHeight() + 3.0f;
-    const int numRows = showAim ? 3 : 2;
-    const float padX = 8.0f;
-    const float padY = 6.0f;
+    const ImVec2 sz2 = showLine2 ? ImGui::CalcTextSize(line2) : ImVec2(0, 0);
+    const float row1W = sz1.x + 16.0f + szBrand.x;
+    const float maxW = std::max({row1W, sz2.x, 220.0f});
+    const float rowH = ImGui::GetTextLineHeight() + 2.0f;
+    const int numRows = showLine2 ? 2 : 1;
+    const float padX = 9.0f;
+    const float padY = 5.0f;
     const float x0 = 10.0f;
     const float y0 = 10.0f;
     const float hudW = maxW + padX * 2.0f;
     const float hudH = padY * 2.0f + rowH * numRows;
+    const float hAlpha = math3d::ClampF32(cfg.hudOpacity, 0.25f, 1.0f);
 
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH), IM_COL32(18, 22, 28, 220), 4.0f);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH), IM_COL32(65, 82, 105, 235), 4.0f, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH),
+                      IM_COL32(14, 18, 24, static_cast<int>(210.0f * hAlpha)), 4.0f);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH),
+                IM_COL32(65, 84, 108, static_cast<int>(215.0f * hAlpha)), 4.0f, 0, 1.0f);
 
     float yCur = y0 + padY;
     AddTextShadow(dl, ImVec2(x0 + padX, yCur), line1Col, line1);
-    AddTextShadow(dl, ImVec2(x0 + hudW - padX - szBrand.x, yCur), IM_COL32(115, 215, 255, 240), kWatermark);
-    yCur += rowH;
-    if (showAim) {
-        AddTextShadow(dl, ImVec2(x0 + padX, yCur), aimCol, line2);
+    AddTextShadow(dl, ImVec2(x0 + hudW - padX - szBrand.x, yCur),
+                  IM_COL32(115, 215, 255, static_cast<int>(225.0f * hAlpha)), kWatermark);
+    if (showLine2) {
         yCur += rowH;
+        AddTextShadow(dl, ImVec2(x0 + padX, yCur), line2Col, line2);
     }
-    AddTextShadow(dl, ImVec2(x0 + padX, yCur), IM_COL32(165, 185, 205, 255), line3);
 }
 
 static void RenderTargetZoomBadge(ImDrawList* dl, const FrameSnapshot& snap) {
@@ -1314,102 +2060,419 @@ static void RenderAimTelemetry(ImDrawList* dl, const OverlaySettings& cfg, const
     AddTextShadow(dl, ImVec2(x0 + padX, py1 + 4.0f), IM_COL32(195, 210, 225, 245), footer);
 }
 
-static void RenderKillFeed(ImDrawList* dl, const OverlaySettings& cfg, const aim::AimAnalyzer& analyzer) {
+static void RenderKillFeed(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapshot& snap, const aim::AimAnalyzer& analyzer) {
+    if (!cfg.showKillFeed) {
+        return;
+    }
     const auto& feed = analyzer.KillFeed();
     if (feed.empty()) {
         return;
     }
 
     const auto now = std::chrono::steady_clock::now();
-    const float rowH = ImGui::GetTextLineHeight() + 6.0f;
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = font ? (font->FontSize * 1.18f) : 17.5f;
+    const float padX = 9.0f;
+    const float padY = 4.0f;
+    const int32_t watchedID = snap.targetPlayer ? snap.targetPlayer->id : (cfg.hasSelectedTarget ? cfg.selectedTargetID : -1);
     // Place below native BF2142 top-left chat / green server disconnect lines
     float y = cfg.showHUD ? 225.0f : 180.0f;
     const float x0 = 10.0f;
 
     for (const auto& entry : feed) {
         const float age = std::chrono::duration<float>(now - entry.time).count();
-        if (age > 6.5f) {
+        if (age > 10.0f) {
             continue;
         }
         float alpha = 1.0f;
-        if (age > 5.0f) {
-            alpha = std::max(0.0f, 1.0f - (age - 5.0f) / 1.5f);
+        if (age > 8.0f) {
+            alpha = std::max(0.0f, 1.0f - (age - 8.0f) / 2.0f);
         }
-        const int aBg = static_cast<int>(205.0f * alpha);
+        const int aBg = static_cast<int>(212.0f * alpha);
         const int aTxt = static_cast<int>(255.0f * alpha);
-        const int aAcc = static_cast<int>(240.0f * alpha);
+        const int aAcc = static_cast<int>(245.0f * alpha);
+        const int aShd = static_cast<int>(220.0f * alpha);
         if (aTxt <= 4) {
             continue;
         }
 
+        const bool isTargetEntry = entry.involvesTarget ||
+                                   (watchedID >= 0 && (entry.killerID == watchedID || entry.victimID == watchedID));
+
         char line[192] = {};
         const char* approx = entry.inferredFromAim ? "~" : "";
         if (entry.distance > 0.5f) {
-            std::snprintf(line, sizeof(line), "KILL  %s -> %s (%s%.0fm)",
+            std::snprintf(line, sizeof(line), "%s%s -> %s (%s%.0fm)",
+                          isTargetEntry ? "[TARGET] " : "",
                           entry.killerName.c_str(), entry.victimName.c_str(), approx, entry.distance);
         } else {
-            std::snprintf(line, sizeof(line), "KILL  %s -> %s",
+            std::snprintf(line, sizeof(line), "%s%s -> %s",
+                          isTargetEntry ? "[TARGET] " : "",
                           entry.killerName.c_str(), entry.victimName.c_str());
         }
 
-        const ImVec2 sz = ImGui::CalcTextSize(line);
-        const float padX = 8.0f;
+        const ImVec2 sz = font ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, line) : ImGui::CalcTextSize(line);
         const float pillW = sz.x + padX * 2.0f + 4.0f;
-        const float pillH = rowH;
+        const float pillH = sz.y + padY * 2.0f;
 
-        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + pillW, y + pillH), IM_COL32(22, 18, 22, aBg), 3.0f);
-        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3.0f, y + pillH), IM_COL32(255, 95, 75, aAcc), 2.0f);
-        dl->AddRect(ImVec2(x0, y), ImVec2(x0 + pillW, y + pillH), IM_COL32(120, 65, 65, aBg), 3.0f, 0, 1.0f);
+        ImU32 bgCol = IM_COL32(18, 20, 26, aBg);
+        ImU32 accCol = (entry.killerTeam == 1) ? IM_COL32(80, 175, 255, aAcc) : IM_COL32(255, 105, 80, aAcc);
+        ImU32 borderCol = IM_COL32(65, 78, 96, aBg);
+        ImU32 txtCol = IM_COL32(228, 234, 242, aTxt);
 
-        AddTextShadow(dl, ImVec2(x0 + padX + 2.0f, y + 3.0f), IM_COL32(255, 225, 130, aTxt), line);
-        y += pillH + 3.0f;
+        if (isTargetEntry) {
+            bgCol = IM_COL32(46, 36, 16, aBg);
+            accCol = IM_COL32(255, 205, 55, aAcc);
+            borderCol = IM_COL32(225, 175, 55, aBg);
+            txtCol = IM_COL32(255, 235, 125, aTxt);
+        }
+
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + pillW, y + pillH), bgCol, 3.0f);
+        dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + 3.0f, y + pillH), accCol, 2.0f);
+        dl->AddRect(ImVec2(x0, y), ImVec2(x0 + pillW, y + pillH), borderCol, 3.0f, 0, 1.0f);
+
+        const ImVec2 txtPos(x0 + padX + 2.0f, y + padY);
+        dl->AddText(font, fontSize, ImVec2(txtPos.x + 1.0f, txtPos.y + 1.0f), IM_COL32(0, 0, 0, aShd), line);
+        dl->AddText(font, fontSize, txtPos, txtCol, line);
+        y += pillH + 4.0f;
     }
 }
 
-void RenderHelpCard(OverlaySettings& cfg, float screenW, float screenH) {
-    if (!cfg.showHelp) {
+static const char* BindActionLabel(BindAction act) {
+    switch (act) {
+        case BindAction::MenuToggle:      return "Settings Menu";
+        case BindAction::Scoreboard:      return "Scoreboard (Camera Switch)";
+        case BindAction::PrevTarget:      return "Previous Alive Player";
+        case BindAction::NextTarget:      return "Next Alive Player";
+        case BindAction::TelemetryToggle: return "Aim Telemetry Graph";
+        case BindAction::EspCycle:        return "ESP Mode Cycle";
+        case BindAction::RadarCycle:      return "Radar Mode Cycle";
+        case BindAction::PovToggle:       return "First-Person POV (Eye-Cam)";
+        case BindAction::PovOffsetDec:    return "POV Forward Offset (-)";
+        case BindAction::PovOffsetInc:    return "POV Forward Offset (+)";
+        case BindAction::LaserCycle:      return "Target Laser Cycle";
+        case BindAction::LaserLenDec:     return "Laser Length (-10m)";
+        case BindAction::LaserLenInc:     return "Laser Length (+10m)";
+        case BindAction::ResetAimStats:   return "Reset Aim Stats (aim_log)";
+        case BindAction::HudToggle:       return "Toggle Top HUD Bar";
+        case BindAction::UnloadDll:       return "Safely Unload DLL";
+#ifndef DEMO_ONLY_BUILD
+        case BindAction::DiagToggle:      return "Live Matrix Diagnostics";
+        case BindAction::QuickDump:       return "Quick Dump to dump.txt";
+#endif
+        default:                          return "Unknown";
+    }
+}
+
+static const char* BindActionIniKey(BindAction act) {
+    switch (act) {
+        case BindAction::MenuToggle:      return "MenuToggle";
+        case BindAction::Scoreboard:      return "Scoreboard";
+        case BindAction::PrevTarget:      return "PrevTarget";
+        case BindAction::NextTarget:      return "NextTarget";
+        case BindAction::TelemetryToggle: return "TelemetryToggle";
+        case BindAction::EspCycle:        return "EspCycle";
+        case BindAction::RadarCycle:      return "RadarCycle";
+        case BindAction::PovToggle:       return "PovToggle";
+        case BindAction::PovOffsetDec:    return "PovOffsetDec";
+        case BindAction::PovOffsetInc:    return "PovOffsetInc";
+        case BindAction::LaserCycle:      return "LaserCycle";
+        case BindAction::LaserLenDec:     return "LaserLenDec";
+        case BindAction::LaserLenInc:     return "LaserLenInc";
+        case BindAction::ResetAimStats:   return "ResetAimStats";
+        case BindAction::HudToggle:       return "HudToggle";
+        case BindAction::UnloadDll:       return "UnloadDll";
+#ifndef DEMO_ONLY_BUILD
+        case BindAction::DiagToggle:      return "DiagToggle";
+        case BindAction::QuickDump:       return "QuickDump";
+#endif
+        default:                          return "";
+    }
+}
+
+void RenderPlaybackBar(OverlaySettings& cfg, const FrameSnapshot& snap, UIActionOutputs& out) {
+    const bool allowBar = snap.inActiveDemoMatch || (snap.demoState.demoPaused && snap.hasLoadedWorld);
+    if (!allowBar) {
         return;
     }
-    ImGui::SetNextWindowPos(ImVec2(screenW * 0.5f, screenH * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.94f);
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
-    if (ImGui::Begin("Горячие клавиши — BF2142 Internal Analyzer###HelpCard", &cfg.showHelp, flags)) {
-        struct Row { const char* key; const char* desc; };
-        static const Row kRows[] = {
-            {"Tab",         "Интерактивная таблица игроков и переключение камеры"},
-            {"PgUp / PgDn", "Следующий / предыдущий живой игрок"},
-            {"F3",          "Телеметрия аима: график угла/скорости и сводка Вкл/Выкл"},
-            {"F4",          "ESP режим (Скелет -> Бокс -> Оба -> Выкл)"},
-            {"F5",          "Радар (Все -> Обзор -> Выкл; перетаскивание мышью в Tab)"},
-            {"F6",          "Вид от 1-го лица (POV / Eye-Cam) Вкл/Выкл"},
-            {"[ / ]",       "Смещение POV вперёд (0.00..4.00м: пехота/техника)"},
-            {"F7",          "Лазер цели (Луч -> Точка -> Выкл)"},
-            {"F8 / F9",     "Длина лазера (-/+ 10м)"},
-#ifndef DEMO_ONLY_BUILD
-            {"F10",         "Окно живой диагностики матриц (кнопка или [F2] -> dump.txt)"},
-            {"F2",          "Быстрый дамп матриц и скелета в dump.txt"},
-#endif
-            {"F11",         "Сброс статистики Aim-анализатора (aim_log.txt)"},
-            {"= / -",       "Подстройка множителя масштаба FOV"},
-            {"Insert",      "Скрыть / показать верхний HUD"},
-            {"F1",          "Показать / скрыть эту справку"},
-            {"End",         "Безопасная выгрузка DLL из процесса игры"}
+    const bool hoverZone = (snap.mouseY >= snap.screenH - 64.0f) &&
+                           (snap.mouseX >= snap.screenW * 0.22f) &&
+                           (snap.mouseX <= snap.screenW * 0.78f);
+    if (!cfg.showMenu && !cfg.scoreboardOpen && !hoverZone) {
+        return;
+    }
+    out.bottomBarActive = true;
+
+    ImGui::SetNextWindowPos(ImVec2(snap.screenW * 0.5f, snap.screenH - 12.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoFocusOnAppearing;
+    if (ImGui::Begin("##DemoPlaybackBar", nullptr, flags)) {
+        const float curSpeed = snap.demoState.playbackSpeed;
+        const bool isPaused = snap.demoState.demoPaused;
+
+        ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f), "DEMO");
+        ImGui::SameLine();
+
+        struct SpeedPreset { const char* label; float val; };
+        static constexpr SpeedPreset kPresets[] = {
+            {"5%", 0.05f}, {"25%", 0.25f}, {"50%", 0.50f},
+            {"100%", 1.00f}, {"150%", 1.50f}, {"300%", 3.00f},
+            {"1000%", 10.00f}
         };
-        if (ImGui::BeginTable("HelpTbl", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_PadOuterX)) {
-            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 110.0f);
-            ImGui::TableSetupColumn("Desc", ImGuiTableColumnFlags_WidthStretch);
-            for (const auto& r : kRows) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.32f, 1.0f), "%s", r.key);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(r.desc);
+        for (const auto& sp : kPresets) {
+            const bool active = !isPaused && snap.demoState.hasPlaybackSpeed &&
+                                (std::fabs(curSpeed - sp.val) < 0.025f);
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.78f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.66f, 0.88f, 1.0f));
             }
-            ImGui::EndTable();
+            if (ImGui::SmallButton(sp.label)) {
+                out.requestSetSpeed = true;
+                out.desiredSpeed = sp.val;
+            }
+            if (active) {
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::SameLine();
+        }
+
+        ImGui::TextDisabled("|");
+        ImGui::SameLine();
+
+        if (isPaused) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.48f, 0.14f, 0.95f));
+        }
+        if (ImGui::SmallButton(isPaused ? "Resume" : "Stop")) {
+            out.requestTogglePause = true;
+        }
+        if (isPaused) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Restart")) {
+            out.requestRestartDemo = true;
         }
     }
     ImGui::End();
+}
+
+void RenderSettingsMenu(OverlaySettings& cfg, const FrameSnapshot& snap, UIActionOutputs& out) {
+    if (!cfg.showMenu) {
+        cfg.rebindingAction = -1;
+        return;
+    }
+
+    ImGui::SetNextWindowPos(ImVec2(snap.screenW * 0.5f, snap.screenH * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(540.0f, 455.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.95f);
+
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    bool open = cfg.showMenu;
+    if (ImGui::Begin("BF2142 Demo Analyzer — Settings###SettingsMenu", &open, flags)) {
+        if (ImGui::BeginTabBar("SettingsTabs")) {
+            // ================= TAB 1: GENERAL =================
+            if (ImGui::BeginTabItem("General")) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f), "Quick Presets");
+                if (ImGui::Button("Clean")) {
+                    cfg.radarMode = 2; // Intel
+                    cfg.espMode = 3;   // Off
+                    cfg.laserMode = 2; // Off
+                    cfg.showTelemetry = false;
+                    cfg.showKillFeed = true;
+                    cfg.showHUD = true;
+                    cfg.radarOpacity = 0.78f;
+                    cfg.hudOpacity = 0.78f;
+                    cfg.settingsDirty = true;
+                    cfg.SetStatus("Preset: Clean");
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Intel Review")) {
+                    cfg.radarMode = 2; // Intel
+                    cfg.espMode = 0;   // Skeleton
+                    cfg.laserMode = 2; // Off
+                    cfg.showTelemetry = false;
+                    cfg.showKillFeed = true;
+                    cfg.showHUD = true;
+                    cfg.radarOpacity = 0.85f;
+                    cfg.settingsDirty = true;
+                    cfg.SetStatus("Preset: Intel Review");
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Aim Debug")) {
+                    cfg.radarMode = 1; // View
+                    cfg.espMode = 2;   // Both
+                    cfg.laserMode = 0; // Beam
+                    cfg.showTelemetry = true;
+                    cfg.showKillFeed = true;
+                    cfg.showHUD = true;
+                    cfg.settingsDirty = true;
+                    cfg.SetStatus("Preset: Aim Debug");
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f), "Overlays & Analysis");
+
+                static const char* kEspItems[] = {"Skeleton", "Box", "Both", "Off"};
+                if (ImGui::Combo("ESP Mode", &cfg.espMode, kEspItems, 4)) {
+                    cfg.settingsDirty = true;
+                }
+                static const char* kRadarItems[] = {"All", "View", "Intel (Legit)", "Off"};
+                if (ImGui::Combo("Radar Mode", &cfg.radarMode, kRadarItems, 4)) {
+                    cfg.settingsDirty = true;
+                }
+                static const char* kLaserItems[] = {"Target Beam", "Target Dot", "Off"};
+                if (ImGui::Combo("Target Laser", &cfg.laserMode, kLaserItems, 3)) {
+                    cfg.settingsDirty = true;
+                }
+                if (cfg.laserMode < 2) {
+                    if (ImGui::SliderFloat("Laser Length (m)", &cfg.laserLength, 20.0f, 300.0f, "%.0f m")) {
+                        cfg.settingsDirty = true;
+                    }
+                }
+
+                bool povToggle = cfg.povEnabled;
+                if (ImGui::Checkbox("First-Person POV (Eye-Cam)", &povToggle)) {
+                    out.requestTogglePOV = true;
+                }
+                if (ImGui::SliderFloat("POV Forward Offset", &cfg.povForwardOffset, 0.00f, 4.00f, "+%.2f m")) {
+                    cfg.settingsDirty = true;
+                }
+
+                if (ImGui::Checkbox("Aim Telemetry Graph", &cfg.showTelemetry)) cfg.settingsDirty = true;
+                ImGui::SameLine(230.0f);
+                if (ImGui::Checkbox("Global Kill Feed", &cfg.showKillFeed)) cfg.settingsDirty = true;
+                if (ImGui::Checkbox("Top HUD Bar", &cfg.showHUD)) cfg.settingsDirty = true;
+
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f), "Appearance");
+                if (ImGui::SliderFloat("Radar Opacity", &cfg.radarOpacity, 0.25f, 1.00f, "%.2f")) cfg.settingsDirty = true;
+                if (ImGui::SliderFloat("Radar Size", &cfg.radarScale, 0.70f, 1.50f, "%.2fx")) cfg.settingsDirty = true;
+                if (ImGui::SliderFloat("HUD Opacity", &cfg.hudOpacity, 0.25f, 1.00f, "%.2f")) cfg.settingsDirty = true;
+                if (ImGui::SliderFloat("ESP FOV Scale", &cfg.fovScale, 0.50f, 2.00f, "%.2fx")) cfg.settingsDirty = true;
+
+                ImGui::Spacing();
+                if (ImGui::Button("Reset Aim Stats")) {
+                    out.requestResetAnalyzer = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Reset Radar Position")) {
+                    cfg.radarHasCustomPos = false;
+                    cfg.radarPosX = 0.0f;
+                    cfg.radarPosY = 0.0f;
+                    cfg.settingsDirty = true;
+                    cfg.SetStatus("Radar position reset");
+                }
+                ImGui::EndTabItem();
+            }
+
+            // ================= TAB 2: CONTROLS =================
+            if (ImGui::BeginTabItem("Controls")) {
+                ImGui::TextDisabled("Click any hotkey button, then press a new key (Esc cancels). Saved to demoanal.ini.");
+                if (ImGui::Button("Reset Default Keybinds")) {
+                    cfg.ResetDefaultKeybinds();
+                    cfg.rebindingAction = -1;
+                    cfg.settingsDirty = true;
+                    cfg.SetStatus("Keybinds reset to defaults");
+                }
+                ImGui::Separator();
+
+                if (ImGui::BeginTable("KeybindsTbl", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                                      ImVec2(0.0f, -4.0f))) {
+                    ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("Hotkey", ImGuiTableColumnFlags_WidthFixed, 145.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (size_t i = 0; i < kBindActionCount; ++i) {
+                        const auto act = static_cast<BindAction>(i);
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(BindActionLabel(act));
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::PushID(static_cast<int>(i));
+                        const bool capturing = (cfg.rebindingAction == static_cast<int>(i));
+                        if (capturing) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.45f, 0.12f, 0.95f));
+                            if (ImGui::Button("Press a key...", ImVec2(135.0f, 0.0f))) {
+                                cfg.rebindingAction = -1;
+                            }
+                            ImGui::PopStyleColor();
+                        } else {
+                            const std::string kName = KeyNameFromVK(cfg.keybinds[i]);
+                            if (ImGui::Button(kName.c_str(), ImVec2(135.0f, 0.0f))) {
+                                cfg.rebindingAction = static_cast<int>(i);
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndTabItem();
+            }
+
+#ifndef DEMO_ONLY_BUILD
+            // ================= TAB 3: DIAGNOSTICS =================
+            if (ImGui::BeginTabItem("Diagnostics")) {
+                ImGui::Spacing();
+                ImGui::Text("Level: %s | Texture: %s",
+                            snap.minimapLevelName.empty() ? "<none>" : snap.minimapLevelName.c_str(),
+                            snap.minimapTex ? "LOADED" : "FALLBACK");
+                ImGui::Text("Bounds: X[%.0f..%.0f] Z[%.0f..%.0f] (%s)",
+                            snap.minimapBounds.minX, snap.minimapBounds.maxX,
+                            snap.minimapBounds.minZ, snap.minimapBounds.maxZ,
+                            snap.minimapBounds.fromHeightdata ? "Heightdata.con" : "default");
+                ImGui::Text("DemoActive: %s | Paused: %s | InMenu: %s | SimRate: %d%% (%.2fx)",
+                            snap.demoState.demoActive ? "YES" : "NO",
+                            snap.demoState.demoPaused ? "YES" : "NO",
+                            snap.demoState.inMenu ? "YES" : "NO",
+                            snap.demoState.simRatePct,
+                            snap.demoState.playbackSpeed);
+                ImGui::Text("MainMenu*: 0x%08X | BF2Menu*: 0x%08X (+0x4E=%d, st=%d)",
+                            static_cast<unsigned>(snap.demoState.mainMenuPtr),
+                            static_cast<unsigned>(snap.demoState.bf2MenuPtr),
+                            snap.demoState.bf2MenuActive ? 1 : 0,
+                            snap.demoState.bf2MenuState);
+                ImGui::Text("TimeMgr*: 0x%08X | SimRateAddr(+0x08): 0x%08X",
+                            static_cast<unsigned>(snap.demoState.timeMgrPtr),
+                            static_cast<unsigned>(snap.demoState.simRateAddr));
+                if (snap.lastSpeedWrite.attempted) {
+                    ImGui::Text("Last Speed Write: [0x%08X] %d%% -> req %d%% -> readback %d%% (%s)",
+                                static_cast<unsigned>(snap.lastSpeedWrite.addr),
+                                snap.lastSpeedWrite.beforePct,
+                                snap.lastSpeedWrite.requestedPct,
+                                snap.lastSpeedWrite.afterPct,
+                                snap.lastSpeedWrite.verified ? "OK" : "MISMATCH");
+                }
+                ImGui::Text("SpottedEvent hits: %u | Minimap ticks: %u",
+                            snap.spottedEventHits, snap.hudMinimapTickCount);
+                ImGui::Separator();
+
+                if (ImGui::Checkbox("Open Live Matrix & Object Probe Window [F10]", &cfg.diagOpen)) {
+                    // toggled directly
+                }
+                if (ImGui::Button("Dump Full Snapshot to dump.txt [F2]")) {
+                    out.requestDumpDiagnostics = true;
+                }
+                if (!cfg.lastDumpStatus.empty()) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f), "%s", cfg.lastDumpStatus.c_str());
+                }
+                ImGui::EndTabItem();
+            }
+#endif
+            ImGui::EndTabBar();
+        }
+    }
+    ImGui::End();
+    if (!open) {
+        cfg.showMenu = false;
+        cfg.rebindingAction = -1;
+    }
 }
 
 void RenderScoreboardWindow(
@@ -1668,90 +2731,39 @@ static void AppendFloatRangeProbe(
     }
 }
 
-static uint32_t ReadObjectTeamSafe(uintptr_t bf2142Base, uintptr_t obj) {
-    if (bf2142Base == 0 || !safemem::IsReadableRange(obj, 0x40)) {
-        return 0;
+static bool ContainsRadarKeywordICase(const std::string& name) {
+    if (name.empty()) {
+        return false;
     }
-    // Walk to root parent (matches CObject::getRootParent at 0x006F1D70)
-    uintptr_t cur = obj;
-    for (int hop = 0; hop < 6; ++hop) {
-        uint8_t rootFlags = 0;
-        if (!safemem::SafeRead<uint8_t>(cur + game::offsets::kObjectRootFlags17, rootFlags)) {
-            break;
+    const std::string lower = ToLowerAscii(name);
+    // Exclude noisy unlock/container templates so deployed gadgets aren't crowded out of the F2 cap
+    if (lower.rfind("unlock", 0) == 0 || lower.rfind("container_empty", 0) == 0) {
+        return false;
+    }
+    static const char* kKeywords[] = {
+        "uav", "drone", "recon", "radar", "scan", "sensor",
+        "ids", "comm", "emp", "orbital", "sat", "beacon", "sonar"
+    };
+    for (const char* kw : kKeywords) {
+        if (lower.find(kw) != std::string::npos) {
+            return true;
         }
-        if ((rootFlags & 0x01) != 0) {
-            break;
-        }
-        uintptr_t parent = 0;
-        if (!safemem::SafeRead<uintptr_t>(cur + game::offsets::kObjectParent34, parent) ||
-            !safemem::IsReadableRange(parent, 0x40) || parent == cur) {
-            break;
-        }
-        cur = parent;
     }
-    // Query IID_PCO (*(bf2142Base + 0x59889C)) via vt[0x0C] and call PCO->vt[0x9C]() (getTeam)
-    uint32_t iidPco = 0;
-    uintptr_t vt = 0;
-    uintptr_t fnQI = 0;
-    if (!safemem::SafeRead<uint32_t>(bf2142Base + 0x59889C, iidPco) || iidPco == 0 ||
-        !safemem::SafeRead<uintptr_t>(cur, vt) ||
-        !safemem::SafeRead<uintptr_t>(vt + 0x0C, fnQI) ||
-        !safemem::IsExecutableAddr(fnQI)) {
-        return 0;
-    }
-    using FnQueryIface = uintptr_t(__thiscall*)(void*, uint32_t);
-    const uintptr_t pco = reinterpret_cast<FnQueryIface>(fnQI)(reinterpret_cast<void*>(cur), iidPco);
-    if (!safemem::IsReadableRange(pco, 0x20)) {
-        return 0;
-    }
-    uintptr_t pcoVt = 0;
-    uintptr_t fnGetTeam = 0;
-    if (!safemem::SafeRead<uintptr_t>(pco, pcoVt) ||
-        !safemem::SafeRead<uintptr_t>(pcoVt + 0x9C, fnGetTeam) ||
-        !safemem::IsExecutableAddr(fnGetTeam)) {
-        return 0;
-    }
-    using FnGetTeam = uint32_t(__thiscall*)(void*);
-    const uint32_t team = reinterpret_cast<FnGetTeam>(fnGetTeam)(reinterpret_cast<void*>(pco));
-    return (team <= 4) ? team : 0;
+    return false;
 }
 
-static bool ReadObjectAbilityRadarSafe(
-    uintptr_t bf2142Base,
-    uintptr_t tmpl,
-    bool& outRadialRadar,
-    int32_t& outRadarRadius) {
-    outRadialRadar = false;
-    outRadarRadius = 0;
-    if (bf2142Base == 0 || !safemem::IsReadableRange(tmpl, 0x30)) {
+static bool IsNoisyStaticNearCamName(const std::string& name) {
+    if (name.empty()) {
         return false;
     }
-    uint32_t iidAbility = 0;
-    uintptr_t tmplVt = 0;
-    uintptr_t fnGetComp = 0;
-    if (!safemem::SafeRead<uint32_t>(bf2142Base + 0x518E10, iidAbility) || iidAbility == 0 ||
-        !safemem::SafeRead<uintptr_t>(tmpl, tmplVt) ||
-        !safemem::SafeRead<uintptr_t>(tmplVt + 0x58, fnGetComp) ||
-        !safemem::IsExecutableAddr(fnGetComp)) {
-        return false;
-    }
-    using FnGetComp = uintptr_t(__thiscall*)(void*, uint32_t);
-    const uintptr_t abilTmpl = reinterpret_cast<FnGetComp>(fnGetComp)(reinterpret_cast<void*>(tmpl), iidAbility);
-    if (!safemem::IsReadableRange(abilTmpl, 0x28)) {
-        return false;
-    }
-    uint8_t radial = 0;
-    int32_t radius = 0;
-    if (!safemem::SafeRead<uint8_t>(abilTmpl + 0x21, radial) ||
-        !safemem::SafeRead<int32_t>(abilTmpl + 0x1C, radius)) {
-        return false;
-    }
-    outRadialRadar = (radial != 0);
-    outRadarRadius = radius;
-    return true;
+    const std::string lower = ToLowerAscii(name);
+    return lower.rfind("wall_", 0) == 0 ||
+           lower.rfind("residential_", 0) == 0 ||
+           lower.rfind("scraper_", 0) == 0 ||
+           lower.rfind("container_", 0) == 0;
 }
 
-static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot& snap) {
+static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot& snap, bool extendedObjScan) {
     char buf[320];
     const uintptr_t base = snap.bf2142Base;
     oss << "\n=== UAV / RADIAL RADAR / SPOTTED PROBE ===\n";
@@ -1846,12 +2858,47 @@ static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot
         int foundRadial = 0;
         struct TmplRadarCache {
             bool isUav = false;
-            float uavRadius = 0.0f;
+            UavFaction uavFaction = UavFaction::None;
+            uint32_t vehType29C = 0;
+            float uavRadius = 50.0f;
+            bool hasAbility = false;
+            bool isRadial = false;
+            int32_t radarRadius = 0;
+            bool nameMatched = false;
+            std::string name;
+        };
+        struct ExtendedObjHit {
+            uintptr_t obj = 0;
+            uintptr_t tmpl = 0;
+            std::string name;
+            math3d::Vec3 pos{};
+            bool hasPos = false;
+            float camDist = 0.0f;
+            uint32_t objFlags = 0;
+            uint32_t team = 0;
+            uint32_t vehType29C = 0;
+            float uavRad2A0 = 0.0f;
+            bool hasAbility = false;
             bool isRadial = false;
             int32_t radarRadius = 0;
         };
         std::unordered_map<uintptr_t, TmplRadarCache> tmplCache;
         tmplCache.reserve(512);
+        std::unordered_map<uintptr_t, int> highAltPerTmpl;
+        std::vector<ExtendedObjHit> nameHits;
+        std::vector<ExtendedObjHit> highAltHits;
+        std::vector<ExtendedObjHit> nearCamHits;
+        const bool hasValidCamPos = extendedObjScan && math3d::IsValidVec3(snap.cam.pos);
+        if (extendedObjScan) {
+            nameHits.reserve(64);
+            highAltHits.reserve(256);
+            highAltPerTmpl.reserve(256);
+            nearCamHits.reserve(64);
+        }
+
+        uint32_t euTeam = 2;
+        uint32_t pacTeam = 1;
+        InferFactionTeams(snap.players, euTeam, pacTeam);
 
         const int maxNodes = static_cast<int>(std::min<uint32_t>(mapSize + 64u, 32768u));
         while (!stack.empty() && visited < maxNodes) {
@@ -1877,9 +2924,9 @@ static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot
             if (!safemem::IsReadableRange(obj, 0x30)) {
                 continue;
             }
-            uint8_t objFlags = 0;
-            safemem::SafeRead<uint8_t>(obj + game::offsets::kObjectFlags, objFlags);
-            if ((objFlags & game::offsets::kObjectFlagDead) != 0) {
+            uint32_t objFlagsFull = 0;
+            safemem::SafeRead<uint32_t>(obj + game::offsets::kObjectFlags, objFlagsFull);
+            if ((objFlagsFull & game::offsets::kObjectFlagDead) != 0) {
                 continue;
             }
             uintptr_t tmpl = 0;
@@ -1891,37 +2938,57 @@ static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot
             auto it = tmplCache.find(tmpl);
             if (it == tmplCache.end()) {
                 TmplRadarCache info{};
-                if (safemem::IsReadableRange(tmpl, 0x30)) {
+                if (safemem::IsReadableRange(tmpl, 0x48)) {
+                    info.name = ReadObjectTemplateNameSafe(tmpl);
+                    info.uavFaction = ClassifyCommanderUavTemplateName(info.name);
+                    if (info.uavFaction != UavFaction::None) {
+                        info.isUav = true;
+                    }
+                    if (extendedObjScan) {
+                        info.nameMatched = ContainsRadarKeywordICase(info.name);
+                    }
                     uint32_t vehType = 0;
                     if (safemem::IsReadableRange(tmpl, 0x2A8) &&
-                        safemem::SafeRead<uint32_t>(tmpl + 0x29C, vehType) && vehType == 7) {
-                        info.isUav = true;
-                        safemem::SafeRead<float>(tmpl + 0x2A0, info.uavRadius);
+                        safemem::SafeRead<uint32_t>(tmpl + 0x29C, vehType)) {
+                        info.vehType29C = vehType;
+                        float rawRad = 0.0f;
+                        if (safemem::SafeRead<float>(tmpl + 0x2A0, rawRad) &&
+                            std::isfinite(rawRad) && rawRad > 1.0f && rawRad <= 250.0f) {
+                            info.uavRadius = rawRad;
+                        }
+                        if (vehType == 7) {
+                            info.isUav = true;
+                        }
                     }
                     bool radialRadar = false;
                     int32_t radarRadius = 0;
-                    if (ReadObjectAbilityRadarSafe(base, tmpl, radialRadar, radarRadius) && radialRadar) {
-                        info.isRadial = true;
+                    if (ReadObjectAbilityRadarSafe(base, tmpl, radialRadar, radarRadius)) {
+                        info.hasAbility = true;
+                        info.isRadial = radialRadar;
                         info.radarRadius = radarRadius;
                     }
                 }
-                it = tmplCache.emplace(tmpl, info).first;
+                it = tmplCache.emplace(tmpl, std::move(info)).first;
             }
             const TmplRadarCache& tInfo = it->second;
-            if (!tInfo.isUav && !tInfo.isRadial) {
-                continue;
-            }
 
             if (tInfo.isUav) {
                 ++foundUav;
                 if (foundUav <= 8) {
                     math3d::Vec3 pos{};
                     const bool hasPos = ReadObjectWorldPosSafe(obj, pos);
-                    const uint32_t team = ReadObjectTeamSafe(base, obj);
+                    uint32_t team = ReadObjectTeamSafe(base, obj);
+                    const bool inferred = (team == 0 && tInfo.uavFaction != UavFaction::None);
+                    if (team == 0) {
+                        if (tInfo.uavFaction == UavFaction::EU) team = euTeam;
+                        else if (tInfo.uavFaction == UavFaction::PAC) team = pacTeam;
+                    }
                     std::snprintf(buf, sizeof(buf),
-                                  "    [ObjMgr UAV] obj=0x%08X tmpl=0x%08X team=%u radius=%.1fm pos=(%.1f, %.1f, %.1f) [ok=%d]\n",
+                                  "    [ObjMgr UAV] obj=0x%08X tmpl=0x%08X name=\"%s\" team=%u%s radius=%.1fm pos=(%.1f, %.1f, %.1f) [ok=%d]\n",
                                   static_cast<unsigned>(obj), static_cast<unsigned>(tmpl),
-                                  team, tInfo.uavRadius, pos.x, pos.y, pos.z, hasPos ? 1 : 0);
+                                  tInfo.name.empty() ? "<unnamed>" : tInfo.name.c_str(),
+                                  team, inferred ? "(inferred)" : "",
+                                  tInfo.uavRadius, pos.x, pos.y, pos.z, hasPos ? 1 : 0);
                     oss << buf;
                 }
             }
@@ -1939,10 +3006,161 @@ static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot
                     oss << buf;
                 }
             }
+
+            if (extendedObjScan) {
+                const bool wantName = tInfo.nameMatched && nameHits.size() < 60;
+                math3d::Vec3 pos{};
+                bool hasPos = false;
+                if (wantName) {
+                    hasPos = ReadObjectWorldPosSafe(obj, pos);
+                    ExtendedObjHit h{};
+                    h.obj = obj;
+                    h.tmpl = tmpl;
+                    h.name = tInfo.name;
+                    h.pos = pos;
+                    h.hasPos = hasPos;
+                    h.objFlags = objFlagsFull;
+                    h.team = ReadObjectTeamSafe(base, obj);
+                    h.vehType29C = tInfo.vehType29C;
+                    h.uavRad2A0 = tInfo.uavRadius;
+                    h.hasAbility = tInfo.hasAbility;
+                    h.isRadial = tInfo.isRadial;
+                    h.radarRadius = tInfo.radarRadius;
+                    nameHits.push_back(std::move(h));
+                }
+
+                // High-altitude / airborne candidate check (worldPos.y > 35.0f), capped at 2 per template
+                // so repeated static roof/cliff props can never crowd out a flying UAV/drone.
+                if (highAltHits.size() < 1024 && highAltPerTmpl[tmpl] < 2) {
+                    if (!hasPos) {
+                        hasPos = ReadObjectWorldPosSafe(obj, pos);
+                    }
+                    if (hasPos && pos.y > 35.0f) {
+                        ++highAltPerTmpl[tmpl];
+                        ExtendedObjHit h{};
+                        h.obj = obj;
+                        h.tmpl = tmpl;
+                        h.name = tInfo.name;
+                        h.pos = pos;
+                        h.hasPos = true;
+                        h.objFlags = objFlagsFull;
+                        h.team = ReadObjectTeamSafe(base, obj);
+                        h.vehType29C = tInfo.vehType29C;
+                        h.uavRad2A0 = tInfo.uavRadius;
+                        h.hasAbility = tInfo.hasAbility;
+                        h.isRadial = tInfo.isRadial;
+                        h.radarRadius = tInfo.radarRadius;
+                        highAltHits.push_back(std::move(h));
+                    }
+                }
+
+                // Near-camera objects (< 15m from ActiveCamera), skipping noisy static map props
+                if (hasValidCamPos && nearCamHits.size() < 256 &&
+                    (objFlagsFull & 0x8000u) == 0 && !IsNoisyStaticNearCamName(tInfo.name)) {
+                    if (!hasPos) {
+                        hasPos = ReadObjectWorldPosSafe(obj, pos);
+                    }
+                    if (hasPos) {
+                        const float dist = math3d::Vec3Dist(pos, snap.cam.pos);
+                        if (dist < 15.0f) {
+                            ExtendedObjHit h{};
+                            h.obj = obj;
+                            h.tmpl = tmpl;
+                            h.name = tInfo.name;
+                            h.pos = pos;
+                            h.hasPos = true;
+                            h.camDist = dist;
+                            h.objFlags = objFlagsFull;
+                            h.team = ReadObjectTeamSafe(base, obj);
+                            h.vehType29C = tInfo.vehType29C;
+                            h.uavRad2A0 = tInfo.uavRadius;
+                            h.hasAbility = tInfo.hasAbility;
+                            h.isRadial = tInfo.isRadial;
+                            h.radarRadius = tInfo.radarRadius;
+                            nearCamHits.push_back(std::move(h));
+                        }
+                    }
+                }
+            }
         }
         std::snprintf(buf, sizeof(buf), "    Scanned %d/%u ObjMgr nodes (%zu unique templates) -> UAV=%d, RadialRadar=%d\n",
                       visited, mapSize, tmplCache.size(), foundUav, foundRadial);
         oss << buf;
+
+        if (extendedObjScan) {
+            oss << "  [F2 Candidate Scan — Keyword Template Matches (uav/drone/recon/radar/scan/sensor/ids/comm/emp/orbital/sat/beacon/sonar)]\n";
+            if (nameHits.empty()) {
+                oss << "    (none)\n";
+            } else {
+                for (const auto& h : nameHits) {
+                    std::snprintf(buf, sizeof(buf),
+                                  "    [KW] obj=0x%08X tmpl=0x%08X name=\"%s\" pos=(%.1f, %.1f, %.1f) flags=0x%04X team=%u t29C=%u r2A0=%.1f abil=%d/%d(%dm)\n",
+                                  static_cast<unsigned>(h.obj), static_cast<unsigned>(h.tmpl),
+                                  h.name.empty() ? "<unnamed>" : h.name.c_str(),
+                                  h.pos.x, h.pos.y, h.pos.z,
+                                  static_cast<unsigned>(h.objFlags & 0xFFFFu), h.team,
+                                  h.vehType29C, std::isfinite(h.uavRad2A0) ? h.uavRad2A0 : -1.0f,
+                                  h.hasAbility ? 1 : 0, h.isRadial ? 1 : 0, h.radarRadius);
+                    oss << buf;
+                }
+            }
+
+            // Sort high-altitude objects highest-first and cap at 2 per template / 40 lines total
+            std::sort(highAltHits.begin(), highAltHits.end(),
+                      [](const ExtendedObjHit& a, const ExtendedObjHit& b) { return a.pos.y > b.pos.y; });
+            std::snprintf(buf, sizeof(buf),
+                          "  [F2 Candidate Scan — High-Altitude Objects (pos.y > 35.0m, %zu raw, top 40 shown, max 2/template)]\n",
+                          highAltHits.size());
+            oss << buf;
+            if (highAltHits.empty()) {
+                oss << "    (none)\n";
+            } else {
+                std::unordered_map<uintptr_t, int> perTmplCount;
+                int printed = 0;
+                for (const auto& h : highAltHits) {
+                    if (printed >= 40) break;
+                    int& cnt = perTmplCount[h.tmpl];
+                    if (cnt >= 2) continue;
+                    ++cnt;
+                    ++printed;
+                    std::snprintf(buf, sizeof(buf),
+                                  "    [ALT] obj=0x%08X tmpl=0x%08X name=\"%s\" pos=(%.1f, %.1f, %.1f) flags=0x%04X team=%u t29C=%u r2A0=%.1f abil=%d/%d(%dm)\n",
+                                  static_cast<unsigned>(h.obj), static_cast<unsigned>(h.tmpl),
+                                  h.name.empty() ? "<unnamed>" : h.name.c_str(),
+                                  h.pos.x, h.pos.y, h.pos.z,
+                                  static_cast<unsigned>(h.objFlags & 0xFFFFu), h.team,
+                                  h.vehType29C, std::isfinite(h.uavRad2A0) ? h.uavRad2A0 : -1.0f,
+                                  h.hasAbility ? 1 : 0, h.isRadial ? 1 : 0, h.radarRadius);
+                    oss << buf;
+                }
+            }
+
+            // Sort near-camera objects closest-first (up to 25 lines)
+            std::sort(nearCamHits.begin(), nearCamHits.end(),
+                      [](const ExtendedObjHit& a, const ExtendedObjHit& b) { return a.camDist < b.camDist; });
+            std::snprintf(buf, sizeof(buf),
+                          "  [F2 Near-Camera Objects (< 15m from ActiveCamera, %zu found, top 25 shown)]\n",
+                          nearCamHits.size());
+            oss << buf;
+            if (nearCamHits.empty()) {
+                oss << "    (none)\n";
+            } else {
+                const size_t limit = std::min<size_t>(nearCamHits.size(), 25u);
+                for (size_t i = 0; i < limit; ++i) {
+                    const auto& h = nearCamHits[i];
+                    std::snprintf(buf, sizeof(buf),
+                                  "    [NEAR %4.1fm] obj=0x%08X tmpl=0x%08X name=\"%s\" pos=(%.1f, %.1f, %.1f) flags=0x%04X team=%u t29C=%u r2A0=%.1f abil=%d/%d(%dm)\n",
+                                  h.camDist,
+                                  static_cast<unsigned>(h.obj), static_cast<unsigned>(h.tmpl),
+                                  h.name.empty() ? "<unnamed>" : h.name.c_str(),
+                                  h.pos.x, h.pos.y, h.pos.z,
+                                  static_cast<unsigned>(h.objFlags & 0xFFFFu), h.team,
+                                  h.vehType29C, std::isfinite(h.uavRad2A0) ? h.uavRad2A0 : -1.0f,
+                                  h.hasAbility ? 1 : 0, h.isRadial ? 1 : 0, h.radarRadius);
+                    oss << buf;
+                }
+            }
+        }
     }
 
     // 3. SpottedEvent::execute (0x0050E910) hit counter & HudMinimap + 0xA94 list
@@ -1990,13 +3208,15 @@ static void AppendRadarAndSpotProbe(std::ostringstream& oss, const FrameSnapshot
     }
 }
 
-std::string BuildDiagnosticDumpText(const OverlaySettings& cfg, const FrameSnapshot& snap) {
+std::string BuildDiagnosticDumpText(const OverlaySettings& cfg, const FrameSnapshot& snap, bool extendedObjScan) {
     std::ostringstream oss;
-    char buf[512];
+    char buf[1024];
 
     std::snprintf(buf, sizeof(buf),
                   "=== CAMERA & DEMO CONTROLLER ===\n"
-                  "  Game*:          0x%08X | DemoRecorder*: 0x%08X | DemoActive: %s\n"
+                  "  Game*:          0x%08X | DemoRecorder*: 0x%08X | DemoActive: %s | Paused: %s | InMenu: %s\n"
+                  "  MainMenu*:      0x%08X | BF2Menu*: 0x%08X (+0x4E=%d, state=%d)\n"
+                  "  TimeManager*:   0x%08X | SimRate(+0x08) @ 0x%08X: %d%% (%.2fx)\n"
                   "  ReplayCamera*:  0x%08X | CameraMode(+0x10): %d (%s) | FollowedID(+0x08): %d\n"
                   "  FreeCamera*:    0x%08X | FreeCam->vt[0x78]() Mat4*: 0x%08X (offset +0x%X)\n"
                   "  Renderer*:      0x%08X | ActiveCamera*: 0x%08X | vFOV: %.2f deg\n"
@@ -2004,6 +3224,16 @@ std::string BuildDiagnosticDumpText(const OverlaySettings& cfg, const FrameSnaps
                   static_cast<unsigned>(snap.demoState.gamePtr),
                   static_cast<unsigned>(snap.demoState.demoRecorderPtr),
                   snap.demoState.demoActive ? "YES" : "NO",
+                  snap.demoState.demoPaused ? "YES" : "NO",
+                  snap.demoState.inMenu ? "YES" : "NO",
+                  static_cast<unsigned>(snap.demoState.mainMenuPtr),
+                  static_cast<unsigned>(snap.demoState.bf2MenuPtr),
+                  snap.demoState.bf2MenuActive ? 1 : 0,
+                  snap.demoState.bf2MenuState,
+                  static_cast<unsigned>(snap.demoState.timeMgrPtr),
+                  static_cast<unsigned>(snap.demoState.simRateAddr),
+                  snap.demoState.simRatePct,
+                  snap.demoState.playbackSpeed,
                   static_cast<unsigned>(snap.demoState.replayCamPtr),
                   snap.demoState.cameraMode,
                   snap.demoState.cameraMode == 0 ? "FreeCam" : "FollowPlayer",
@@ -2020,8 +3250,26 @@ std::string BuildDiagnosticDumpText(const OverlaySettings& cfg, const FrameSnaps
                   cfg.povActive ? "YES" : "NO",
                   cfg.povForwardOffset);
     oss << buf;
+    if (snap.lastSpeedWrite.attempted) {
+        std::snprintf(buf, sizeof(buf),
+                      "  Last Speed Set: addr=0x%08X before=%d%% req=%d%% after=%d%% (%s)\n",
+                      static_cast<unsigned>(snap.lastSpeedWrite.addr),
+                      snap.lastSpeedWrite.beforePct,
+                      snap.lastSpeedWrite.requestedPct,
+                      snap.lastSpeedWrite.afterPct,
+                      snap.lastSpeedWrite.verified ? "OK" : "MISMATCH");
+        oss << buf;
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "  Minimap Level:  \"%s\" | Tex: %s | Bounds: X[%.0f..%.0f] Z[%.0f..%.0f] (%s)\n",
+                  snap.minimapLevelName.empty() ? "<none>" : snap.minimapLevelName.c_str(),
+                  snap.minimapTex ? "LOADED" : "FALLBACK",
+                  snap.minimapBounds.minX, snap.minimapBounds.maxX,
+                  snap.minimapBounds.minZ, snap.minimapBounds.maxZ,
+                  snap.minimapBounds.fromHeightdata ? "Heightdata.con" : "default");
+    oss << buf;
 
-    AppendRadarAndSpotProbe(oss, snap);
+    AppendRadarAndSpotProbe(oss, snap, extendedObjScan);
 
     if (snap.demoState.freeCamPtr != 0) {
         oss << "\n  [MultiPlayerFreeCamera Raw Floats +0x80..+0x100]\n";
@@ -2146,7 +3394,7 @@ bool WriteDiagnosticDumpFile(const OverlaySettings& cfg, const FrameSnapshot& sn
     char ts[32] = {};
     std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmBuf);
 
-    std::string body = BuildDiagnosticDumpText(cfg, snap);
+    std::string body = BuildDiagnosticDumpText(cfg, snap, true);
     std::fprintf(f, "\n====================================================================\n");
     std::fprintf(f, "[%s] BF2142 INTERNAL DIAGNOSTIC SNAPSHOT\n", ts);
     std::fprintf(f, "====================================================================\n%s\n", body.c_str());
@@ -2156,54 +3404,246 @@ bool WriteDiagnosticDumpFile(const OverlaySettings& cfg, const FrameSnapshot& sn
 }
 #endif
 
+static void RenderMenuHUDBar(ImDrawList* dl, const OverlaySettings& cfg, bool isPausedInDemo) {
+    if (!cfg.showHUD) {
+        return;
+    }
+    const std::string menuKey = KeyNameFromVK(cfg.KeyFor(BindAction::MenuToggle));
+    char left[96] = {};
 #ifdef DEMO_ONLY_BUILD
-static void RenderDemoOnlyLockedBanner(ImDrawList* dl) {
-    static const char* kStatus = "Replay inactive";
-    static const char* kBrand = "demoanal by pauk";
-    static const char* kSub = "[F1] Help | [End] Unload";
+    const char* stateLabel = isPausedInDemo ? "Paused" : "Replay inactive";
+#else
+    const char* stateLabel = isPausedInDemo ? "Paused" : "Menu";
+#endif
+    std::snprintf(left, sizeof(left), "%s | [%s] Menu", stateLabel, menuKey.c_str());
 
-    const ImVec2 szStatus = ImGui::CalcTextSize(kStatus);
+    static const char* kBrand = "demoanal by pauk";
+    const ImVec2 szLeft = ImGui::CalcTextSize(left);
     const ImVec2 szBrand = ImGui::CalcTextSize(kBrand);
-    const ImVec2 szSub = ImGui::CalcTextSize(kSub);
-    const float row1W = szStatus.x + 18.0f + szBrand.x;
-    const float maxW = std::max({row1W, szSub.x, 220.0f});
-    const float rowH = ImGui::GetTextLineHeight() + 3.0f;
-    const float padX = 8.0f;
-    const float padY = 6.0f;
+    const float padX = 9.0f;
+    const float padY = 5.0f;
+    const float rowH = ImGui::GetTextLineHeight() + 2.0f;
     const float x0 = 10.0f;
     const float y0 = 10.0f;
-    const float hudW = maxW + padX * 2.0f;
-    const float hudH = padY * 2.0f + rowH * 2.0f;
+    const float hudW = std::max(szLeft.x + 16.0f + szBrand.x, 220.0f) + padX * 2.0f;
+    const float hudH = padY * 2.0f + rowH;
+    const float hAlpha = math3d::ClampF32(cfg.hudOpacity, 0.25f, 1.0f);
 
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH), IM_COL32(18, 22, 28, 220), 4.0f);
-    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH), IM_COL32(65, 82, 105, 235), 4.0f, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH),
+                      IM_COL32(14, 18, 24, static_cast<int>(210.0f * hAlpha)), 4.0f);
+    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + hudW, y0 + hudH),
+                IM_COL32(65, 84, 108, static_cast<int>(215.0f * hAlpha)), 4.0f, 0, 1.0f);
 
-    AddTextShadow(dl, ImVec2(x0 + padX, y0 + padY), IM_COL32(215, 220, 230, 255), kStatus);
-    AddTextShadow(dl, ImVec2(x0 + hudW - padX - szBrand.x, y0 + padY), IM_COL32(115, 215, 255, 240), kBrand);
-    AddTextShadow(dl, ImVec2(x0 + padX, y0 + padY + rowH), IM_COL32(155, 175, 195, 255), kSub);
+    const ImU32 stateCol = isPausedInDemo ? IM_COL32(255, 200, 90, 255) : IM_COL32(210, 218, 228, 255);
+    AddTextShadow(dl, ImVec2(x0 + padX, y0 + padY), stateCol, left);
+    AddTextShadow(dl, ImVec2(x0 + hudW - padX - szBrand.x, y0 + padY),
+                  IM_COL32(115, 215, 255, static_cast<int>(225.0f * hAlpha)), kBrand);
 }
+
+void OverlaySettings::ResetDefaultKeybinds() {
+    keybinds[static_cast<size_t>(BindAction::MenuToggle)]      = VK_F1;
+    keybinds[static_cast<size_t>(BindAction::Scoreboard)]      = VK_TAB;
+    keybinds[static_cast<size_t>(BindAction::PrevTarget)]      = VK_PRIOR;
+    keybinds[static_cast<size_t>(BindAction::NextTarget)]      = VK_NEXT;
+    keybinds[static_cast<size_t>(BindAction::TelemetryToggle)] = VK_F3;
+    keybinds[static_cast<size_t>(BindAction::EspCycle)]        = VK_F4;
+    keybinds[static_cast<size_t>(BindAction::RadarCycle)]      = VK_F5;
+    keybinds[static_cast<size_t>(BindAction::PovToggle)]       = VK_F6;
+    keybinds[static_cast<size_t>(BindAction::PovOffsetDec)]    = VK_OEM_4; // [
+    keybinds[static_cast<size_t>(BindAction::PovOffsetInc)]    = VK_OEM_6; // ]
+    keybinds[static_cast<size_t>(BindAction::LaserCycle)]      = VK_F7;
+    keybinds[static_cast<size_t>(BindAction::LaserLenDec)]     = VK_F8;
+    keybinds[static_cast<size_t>(BindAction::LaserLenInc)]     = VK_F9;
+    keybinds[static_cast<size_t>(BindAction::ResetAimStats)]   = VK_F11;
+    keybinds[static_cast<size_t>(BindAction::HudToggle)]       = VK_INSERT;
+    keybinds[static_cast<size_t>(BindAction::UnloadDll)]       = VK_END;
+#ifndef DEMO_ONLY_BUILD
+    keybinds[static_cast<size_t>(BindAction::DiagToggle)]      = VK_F10;
+    keybinds[static_cast<size_t>(BindAction::QuickDump)]       = VK_F2;
 #endif
+}
+
+std::string KeyNameFromVK(uint32_t vk) {
+    if (vk == 0) return "None";
+    if (vk >= VK_F1 && vk <= VK_F12) {
+        return "F" + std::to_string(vk - VK_F1 + 1);
+    }
+    if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) {
+        return std::string(1, static_cast<char>(vk));
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        return "Num" + std::to_string(vk - VK_NUMPAD0);
+    }
+    switch (vk) {
+        case VK_TAB:      return "Tab";
+        case VK_RETURN:   return "Enter";
+        case VK_ESCAPE:   return "Esc";
+        case VK_SPACE:    return "Space";
+        case VK_PRIOR:    return "PgUp";
+        case VK_NEXT:     return "PgDn";
+        case VK_END:      return "End";
+        case VK_HOME:     return "Home";
+        case VK_INSERT:   return "Ins";
+        case VK_DELETE:   return "Del";
+        case VK_BACK:     return "Bksp";
+        case VK_LEFT:     return "Left";
+        case VK_RIGHT:    return "Right";
+        case VK_UP:       return "Up";
+        case VK_DOWN:     return "Down";
+        case VK_OEM_4:    return "[";
+        case VK_OEM_6:    return "]";
+        case VK_OEM_3:    return "~";
+        case VK_OEM_MINUS:return "-";
+        case VK_OEM_PLUS: return "=";
+        case VK_OEM_1:    return ";";
+        case VK_OEM_7:    return "'";
+        case VK_OEM_COMMA:return ",";
+        case VK_OEM_PERIOD:return ".";
+        case VK_OEM_2:    return "/";
+        case VK_OEM_5:    return "\\";
+        case VK_SHIFT:    return "Shift";
+        case VK_CONTROL:  return "Ctrl";
+        case VK_MENU:     return "Alt";
+        default: {
+            char b[16];
+            std::snprintf(b, sizeof(b), "VK_0x%02X", static_cast<unsigned>(vk));
+            return std::string(b);
+        }
+    }
+}
+
+bool SaveSettingsToIni(const OverlaySettings& cfg) {
+    const std::string path = safemem::GetPathNextToDll("demoanal.ini");
+    std::ofstream f(path, std::ios::trunc);
+    if (!f.is_open()) {
+        return false;
+    }
+    f << "[General]\n";
+    f << "ShowHUD=" << (cfg.showHUD ? 1 : 0) << "\n";
+    f << "ShowKillFeed=" << (cfg.showKillFeed ? 1 : 0) << "\n";
+    f << "ShowTelemetry=" << (cfg.showTelemetry ? 1 : 0) << "\n";
+    f << "EspMode=" << cfg.espMode << "\n";
+    f << "RadarMode=" << cfg.radarMode << "\n";
+    f << "LaserMode=" << cfg.laserMode << "\n";
+    f << "LaserLength=" << cfg.laserLength << "\n";
+    f << "PovForwardOffset=" << cfg.povForwardOffset << "\n";
+    f << "FovScale=" << cfg.fovScale << "\n";
+    f << "HudOpacity=" << cfg.hudOpacity << "\n";
+
+    f << "\n[Radar]\n";
+    f << "RadarOpacity=" << cfg.radarOpacity << "\n";
+    f << "RadarScale=" << cfg.radarScale << "\n";
+    f << "HasCustomPos=" << (cfg.radarHasCustomPos ? 1 : 0) << "\n";
+    f << "PosX=" << cfg.radarPosX << "\n";
+    f << "PosY=" << cfg.radarPosY << "\n";
+
+    f << "\n[Keybinds]\n";
+    for (size_t i = 0; i < kBindActionCount; ++i) {
+        const char* k = BindActionIniKey(static_cast<BindAction>(i));
+        if (k && k[0]) {
+            f << k << "=" << cfg.keybinds[i] << "\n";
+        }
+    }
+    f.flush();
+    return static_cast<bool>(f);
+}
+
+bool LoadSettingsFromIni(OverlaySettings& cfg) {
+    const std::string path = safemem::GetPathNextToDll("demoanal.ini");
+    std::ifstream f(path);
+    if (!f.is_open()) {
+        return false;
+    }
+    std::string section;
+    std::string line;
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.pop_back();
+        return s;
+    };
+
+    while (std::getline(f, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = line.substr(1, line.size() - 2);
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = trim(line.substr(0, eq));
+        const std::string val = trim(line.substr(eq + 1));
+        if (key.empty() || val.empty()) continue;
+
+        auto parseInt = [&](int& dst, int lo, int hi) {
+            int v = 0;
+            if (std::sscanf(val.c_str(), "%d", &v) == 1) dst = std::clamp(v, lo, hi);
+        };
+        auto parseBool = [&](bool& dst) {
+            int v = 0;
+            if (std::sscanf(val.c_str(), "%d", &v) == 1) dst = (v != 0);
+        };
+        auto parseFloat = [&](float& dst, float lo, float hi) {
+            float v = 0.0f;
+            if (std::sscanf(val.c_str(), "%f", &v) == 1 && std::isfinite(v)) dst = math3d::ClampF32(v, lo, hi);
+        };
+
+        if (section == "General") {
+            if (key == "ShowHUD") parseBool(cfg.showHUD);
+            else if (key == "ShowKillFeed") parseBool(cfg.showKillFeed);
+            else if (key == "ShowTelemetry") parseBool(cfg.showTelemetry);
+            else if (key == "EspMode") parseInt(cfg.espMode, 0, 3);
+            else if (key == "RadarMode") parseInt(cfg.radarMode, 0, 3);
+            else if (key == "LaserMode") parseInt(cfg.laserMode, 0, 2);
+            else if (key == "LaserLength") parseFloat(cfg.laserLength, 20.0f, 300.0f);
+            else if (key == "PovForwardOffset") parseFloat(cfg.povForwardOffset, 0.0f, 4.0f);
+            else if (key == "FovScale") parseFloat(cfg.fovScale, 0.4f, 2.5f);
+            else if (key == "HudOpacity") parseFloat(cfg.hudOpacity, 0.25f, 1.0f);
+        } else if (section == "Radar") {
+            if (key == "RadarOpacity") parseFloat(cfg.radarOpacity, 0.25f, 1.0f);
+            else if (key == "RadarScale") parseFloat(cfg.radarScale, 0.70f, 1.50f);
+            else if (key == "HasCustomPos") parseBool(cfg.radarHasCustomPos);
+            else if (key == "PosX") parseFloat(cfg.radarPosX, 0.0f, 8192.0f);
+            else if (key == "PosY") parseFloat(cfg.radarPosY, 0.0f, 8192.0f);
+        } else if (section == "Keybinds") {
+            unsigned vk = 0;
+            if (std::sscanf(val.c_str(), "%u", &vk) == 1 && vk > 0 && vk < 256) {
+                for (size_t i = 0; i < kBindActionCount; ++i) {
+                    if (key == BindActionIniKey(static_cast<BindAction>(i))) {
+                        cfg.keybinds[i] = static_cast<uint32_t>(vk);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
 
 void RenderAll(
     OverlaySettings& cfg,
     const FrameSnapshot& snap,
     const aim::AimAnalyzer& analyzer,
-    int32_t& outPickedTargetID,
-    bool& outUserSwitchedTarget,
-    bool& outRequestCloseScoreboard) {
-    outPickedTargetID = -1;
-    outUserSwitchedTarget = false;
-    outRequestCloseScoreboard = false;
+    UIActionOutputs& outActions) {
+    outActions = UIActionOutputs{};
 
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
 
-#ifdef DEMO_ONLY_BUILD
-    if (!snap.demoState.demoActive) {
-        RenderDemoOnlyLockedBanner(bg);
-        RenderHelpCard(cfg, snap.screenW, snap.screenH);
+    // Outside an active demo match (e.g. BF2142 main menu, loading screen, or non-demo in DEMO_ONLY_BUILD):
+    // suppress all in-game overlays (ESP, radar, Intel Spot, kill feed, lasers, POV, telemetry) and show
+    // only the sleek top-left HUD bar + Settings Menu (F1) (plus playback bar if paused inside a loaded demo).
+    if (!snap.inActiveDemoMatch) {
+        const bool pausedInDemo = snap.demoState.demoPaused && snap.hasLoadedWorld && !snap.demoState.inMenu;
+        RenderMenuHUDBar(bg, cfg, pausedInDemo);
+        if (pausedInDemo) {
+            RenderPlaybackBar(cfg, snap, outActions);
+        }
+        RenderSettingsMenu(cfg, snap, outActions);
+#ifndef DEMO_ONLY_BUILD
+        RenderDiagnosticWindow(cfg, snap);
+#endif
         return;
     }
-#endif
 
     RenderESP(bg, cfg, snap);
 
@@ -2225,12 +3665,18 @@ void RenderAll(
     if (!povScopedReticle) {
         RenderTargetZoomBadge(bg, snap);
     }
-    RenderKillFeed(bg, cfg, analyzer);
+    RenderKillFeed(bg, cfg, snap, analyzer);
     RenderAimTelemetry(bg, cfg, snap, analyzer);
 
-    RenderHelpCard(cfg, snap.screenW, snap.screenH);
-    RenderScoreboardWindow(cfg, snap, outPickedTargetID, outUserSwitchedTarget, outRequestCloseScoreboard);
+    // Render Radar before Scoreboard/Settings so ##DraggableRadarWin never overlaps or steals clicks
+    // from top-right [X] close buttons.
     RenderRadar(bg, cfg, snap);
+    RenderPlaybackBar(cfg, snap, outActions);
+    RenderSettingsMenu(cfg, snap, outActions);
+    RenderScoreboardWindow(cfg, snap,
+                           outActions.pickedTargetID,
+                           outActions.userSwitchedTarget,
+                           outActions.requestCloseScoreboard);
 #ifndef DEMO_ONLY_BUILD
     RenderDiagnosticWindow(cfg, snap);
 #endif
