@@ -598,15 +598,6 @@ void RenderLasers(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapsho
     }
 }
 
-struct ActiveUavZone {
-    uintptr_t obj = 0;
-    math3d::Vec3 pos{};
-    float radius = 50.0f;
-    uint32_t team = 0; // 0 = neutral/unknown, 1 or 2 = team
-    bool isRadialRadar = false;
-    bool isSonar = false;
-};
-
 enum class UavFaction : uint8_t {
     None = 0,
     EU = 1,
@@ -1780,6 +1771,8 @@ void RenderHUD(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapshot& 
         }
     }
 
+    const char* recTag = cfg.exportRecording ? " | REC" : "";
+
     char line1[256] = {};
     ImU32 line1Col = IM_COL32(240, 245, 250, 255);
     if (snap.targetPlayer) {
@@ -1800,15 +1793,15 @@ void RenderHUD(ImDrawList* dl, const OverlaySettings& cfg, const FrameSnapshot& 
                 line1Col = (mag >= 3.0f) ? IM_COL32(255, 195, 85, 255) : IM_COL32(115, 240, 255, 255);
             }
         }
-        std::snprintf(line1, sizeof(line1), "%s (%s) | %s%s%s | [%s] Menu",
-                      tp.name.c_str(), st, camTag, zoomStr, speedTag, menuKey.c_str());
+        std::snprintf(line1, sizeof(line1), "%s (%s) | %s%s%s%s | [%s] Menu",
+                      tp.name.c_str(), st, camTag, zoomStr, speedTag, recTag, menuKey.c_str());
     } else if (cfg.hasSelectedTarget && !cfg.selectedTargetName.empty()) {
         line1Col = IM_COL32(255, 175, 110, 255);
-        std::snprintf(line1, sizeof(line1), "%s (WAIT) | %s%s | [%s] Menu",
-                      cfg.selectedTargetName.c_str(), camTag, speedTag, menuKey.c_str());
+        std::snprintf(line1, sizeof(line1), "%s (WAIT) | %s%s%s | [%s] Menu",
+                      cfg.selectedTargetName.c_str(), camTag, speedTag, recTag, menuKey.c_str());
     } else {
-        std::snprintf(line1, sizeof(line1), "No Target | %s%s | [%s] Menu",
-                      camTag, speedTag, menuKey.c_str());
+        std::snprintf(line1, sizeof(line1), "No Target | %s%s%s | [%s] Menu",
+                      camTag, speedTag, recTag, menuKey.c_str());
     }
 
     const bool hasStatusToast = !cfg.statusMsg.empty() && std::chrono::steady_clock::now() < cfg.statusUntil;
@@ -2155,6 +2148,7 @@ static const char* BindActionLabel(BindAction act) {
         case BindAction::LaserLenInc:     return "Laser Length (+10m)";
         case BindAction::ResetAimStats:   return "Reset Aim Stats (aim_log)";
         case BindAction::HudToggle:       return "Toggle Top HUD Bar";
+        case BindAction::ExportToggle:    return "Match Export (Start / Stop)";
         case BindAction::UnloadDll:       return "Safely Unload DLL";
 #ifndef DEMO_ONLY_BUILD
         case BindAction::DiagToggle:      return "Live Matrix Diagnostics";
@@ -2181,6 +2175,7 @@ static const char* BindActionIniKey(BindAction act) {
         case BindAction::LaserLenInc:     return "LaserLenInc";
         case BindAction::ResetAimStats:   return "ResetAimStats";
         case BindAction::HudToggle:       return "HudToggle";
+        case BindAction::ExportToggle:    return "ExportToggle";
         case BindAction::UnloadDll:       return "UnloadDll";
 #ifndef DEMO_ONLY_BUILD
         case BindAction::DiagToggle:      return "DiagToggle";
@@ -2266,7 +2261,7 @@ void RenderSettingsMenu(OverlaySettings& cfg, const FrameSnapshot& snap, UIActio
     }
 
     ImGui::SetNextWindowPos(ImVec2(snap.screenW * 0.5f, snap.screenH * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540.0f, 455.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(540.0f, 520.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.95f);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
@@ -2365,6 +2360,33 @@ void RenderSettingsMenu(OverlaySettings& cfg, const FrameSnapshot& snap, UIActio
                     cfg.radarPosY = 0.0f;
                     cfg.settingsDirty = true;
                     cfg.SetStatus("Radar position reset");
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.55f, 0.86f, 1.0f, 1.0f), "Match Telemetry Export (export_match.json)");
+                {
+                    const std::string expKey = KeyNameFromVK(cfg.KeyFor(BindAction::ExportToggle));
+                    char btnLabel[64] = {};
+                    if (cfg.exportRecording) {
+                        std::snprintf(btnLabel, sizeof(btnLabel), "Stop Match Export [%s]", expKey.c_str());
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.20f, 0.18f, 0.95f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.28f, 0.24f, 1.0f));
+                    } else {
+                        std::snprintf(btnLabel, sizeof(btnLabel), "Start Match Export [%s]", expKey.c_str());
+                    }
+                    if (ImGui::Button(btnLabel)) {
+                        out.requestToggleExport = true;
+                    }
+                    if (cfg.exportRecording) {
+                        ImGui::PopStyleColor(2);
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f),
+                                           "REC: %zu ticks | %.1fs | %zu events",
+                                           cfg.exportTickCount, cfg.exportDurationSec, cfg.exportEventCount);
+                    } else if (!cfg.lastExportStatus.empty()) {
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f), "%s", cfg.lastExportStatus.c_str());
+                    }
                 }
                 ImGui::EndTabItem();
             }
@@ -3456,6 +3478,7 @@ void OverlaySettings::ResetDefaultKeybinds() {
     keybinds[static_cast<size_t>(BindAction::LaserLenInc)]     = VK_F9;
     keybinds[static_cast<size_t>(BindAction::ResetAimStats)]   = VK_F11;
     keybinds[static_cast<size_t>(BindAction::HudToggle)]       = VK_INSERT;
+    keybinds[static_cast<size_t>(BindAction::ExportToggle)]    = VK_F12;
     keybinds[static_cast<size_t>(BindAction::UnloadDll)]       = VK_END;
 #ifndef DEMO_ONLY_BUILD
     keybinds[static_cast<size_t>(BindAction::DiagToggle)]      = VK_F10;
@@ -3618,6 +3641,13 @@ bool LoadSettingsFromIni(OverlaySettings& cfg) {
         }
     }
     return true;
+}
+
+void QueryActiveUAVs(
+    uintptr_t bf2142Base,
+    const game::PlayerListResult& players,
+    std::vector<ActiveUavZone>& out) {
+    ReadActiveUAVs(bf2142Base, players, out);
 }
 
 void RenderAll(

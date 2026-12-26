@@ -78,6 +78,7 @@ set(CORE_SOURCES
 
 set(ANALYZER_SOURCES
     analyzer/aim_analyzer.cpp
+    analyzer/match_exporter.cpp
     analyzer/minimap_tex.cpp
     analyzer/overlay_ui.cpp
     analyzer/dllmain.cpp
@@ -196,4 +197,42 @@ if(BUILD_TESTING)
     target_link_options(test_aim_analyzer PRIVATE ${COMMON_LINK_OPTS})
     target_link_libraries(test_aim_analyzer PRIVATE kernel32)
     add_test(NAME aim_analyzer_tests COMMAND test_aim_analyzer)
+
+    add_executable(test_match_exporter
+        tests/test_match_exporter.cpp
+        core/math3d.cpp
+        core/safe_mem.cpp
+        core/raycast.cpp
+        analyzer/aim_analyzer.cpp
+        analyzer/match_exporter.cpp
+    )
+    target_include_directories(test_match_exporter PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/analyzer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+    target_compile_definitions(test_match_exporter PRIVATE ${COMMON_COMPILE_DEFS})
+    target_compile_options(test_match_exporter PRIVATE ${COMMON_COMPILE_OPTS})
+    target_link_options(test_match_exporter PRIVATE ${COMMON_LINK_OPTS})
+    target_link_libraries(test_match_exporter PRIVATE kernel32)
+    add_test(NAME match_exporter_tests COMMAND test_match_exporter)
+
+    add_executable(test_match_exporter_demo_only
+        tests/test_match_exporter.cpp
+        core/math3d.cpp
+        core/safe_mem.cpp
+        core/raycast.cpp
+        analyzer/aim_analyzer.cpp
+        analyzer/match_exporter.cpp
+    )
+    target_include_directories(test_match_exporter_demo_only PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/analyzer"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+    target_compile_definitions(test_match_exporter_demo_only PRIVATE ${COMMON_COMPILE_DEFS} DEMO_ONLY_BUILD)
+    target_compile_options(test_match_exporter_demo_only PRIVATE ${COMMON_COMPILE_OPTS})
+    target_link_options(test_match_exporter_demo_only PRIVATE ${COMMON_LINK_OPTS})
+    target_link_libraries(test_match_exporter_demo_only PRIVATE kernel32)
+    add_test(NAME match_exporter_demo_only_tests COMMAND test_match_exporter_demo_only)
 endif()

@@ -12,6 +12,7 @@ The shared build (`bf2142_internal_shared.dll`) is strictly locked to active Bat
 - **Visibility ESP** — bone-based skeleton and 2D bounding boxes with native `ObjectManager::rayCast` LOS coloring (bright when visible, dim behind walls).
 - **First-Person POV** — attaches the camera to any watched player with synced ADS/scope magnification (`CPlayer + 0xC0`), smooth input suppression (with `Q` speed-wheel passthrough), and playback speed control (`5%`–`1000%` via `TimeManager`).
 - **Aim Telemetry & Kill Feed** — logs `[SNAP]`, `[LOCK]`, and `[KILL]` events with `[VISIBLE]` / `[BEHIND WALL]` tags to `aim_log.txt`, plus a rolling 5-second sparkline and server-wide kill feed.
+- **Match Telemetry Export & Web Replay Viewer** — press `F12` (or `F1 -> General -> Start / Stop Match Export`) during a BattleRecorder demo to export compact 10 Hz JSON (`export_match.json`), then review it in the standalone React + TypeScript + Three.js viewer (`replay-viewer/`).
 - **In-Game Settings & Keybinds** — every option and hotkey is configurable inside the `F1` menu and auto-saved to `demoanal.ini`.
 <p align="center">
   <img src="https://github.com/user-attachments/assets/23e8653e-10c1-4257-9a30-b148cd63f65f" width="100%" alt="Tab scoreboard and playback bar" />
@@ -30,6 +31,20 @@ The shared build (`bf2142_internal_shared.dll`) is strictly locked to active Bat
 
 
 
+
+## Web Replay Viewer (`replay-viewer/`)
+
+Review exported `export_match.json` files in `2D`, esports-style `3D Table` (angled orbit camera with kill lasers and elevation pins), or optional `3rd Person` / `1st Person` POV modes:
+
+```bash
+# Optional: extract BF2142 level minimaps into replay-viewer/public/maps/
+python tools/extract_minimaps.py "<path-to-BF2142>"
+
+# Start the replay viewer (includes a one-click bundled demo match)
+cd replay-viewer && npm install && npm run dev
+```
+
+See [replay-viewer/README.md](replay-viewer/README.md) for full controls and details.
 
 ## Quick Start (Demo-Only Build)
 

@@ -3,6 +3,7 @@
 *.exe~
 *.dll
 *_old.dll
+bf2142_internal_old_*.dll
 *.pdb
 *.lib
 *.exp
@@ -45,3 +46,11 @@ demoanalyzer_151.dll
 # Heavy reverse-engineering artifacts (optional local files)
 demoanalyzer_decompiled.c
 x86asm/
+
+# Web Replay Viewer (Node / Vite)
+replay-viewer/node_modules/
+replay-viewer/dist/
+replay-viewer/public/maps/*.png
+
+# Local exported match telemetry
+export_match.json

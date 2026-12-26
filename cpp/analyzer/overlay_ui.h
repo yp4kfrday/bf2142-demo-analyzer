@@ -29,6 +29,7 @@ enum class BindAction : int {
     LaserLenInc,
     ResetAimStats,
     HudToggle,
+    ExportToggle,
     UnloadDll,
 #ifndef DEMO_ONLY_BUILD
     DiagToggle,
@@ -48,6 +49,15 @@ struct IntelSpotEvent {
     std::chrono::steady_clock::time_point time{};
 };
 
+struct ActiveUavZone {
+    uintptr_t obj = 0;
+    math3d::Vec3 pos{};
+    float radius = 50.0f;
+    uint32_t team = 0; // 0 = neutral/unknown, 1 or 2 = team
+    bool isRadialRadar = false;
+    bool isSonar = false;
+};
+
 struct UIActionOutputs {
     int32_t pickedTargetID = -1;
     bool userSwitchedTarget = false;
@@ -55,6 +65,7 @@ struct UIActionOutputs {
     bool requestTogglePOV = false;
     bool requestResetAnalyzer = false;
     bool requestDumpDiagnostics = false;
+    bool requestToggleExport = false;
     bool requestSetSpeed = false;
     float desiredSpeed = 1.0f;
     bool requestRestartDemo = false;
@@ -76,6 +87,12 @@ struct OverlaySettings {
     int laserMode = 2;          // 0: Target Beam, 1: Target Dot, 2: Off (default Off)
     float laserLength = 40.0f;
     bool showTelemetry = false; // Toggleable aim-telemetry sparkline & summary
+    bool exportRecording = false; // Match JSON telemetry exporter toggle
+
+    size_t exportTickCount = 0;
+    size_t exportEventCount = 0;
+    float exportDurationSec = 0.0f;
+    std::string lastExportStatus;
 
     bool povEnabled = false;
     bool povActive = false;
@@ -169,6 +186,12 @@ std::string KeyNameFromVK(uint32_t vk);
 // Persists settings, radar position, and custom keybinds to demoanal.ini next to the DLL.
 bool LoadSettingsFromIni(OverlaySettings& cfg);
 bool SaveSettingsToIni(const OverlaySettings& cfg);
+
+// Queries live Commander UAVs, deployed Motion Sonars, and RadialRadar zones (cached at ~5 Hz).
+void QueryActiveUAVs(
+    uintptr_t bf2142Base,
+    const game::PlayerListResult& players,
+    std::vector<ActiveUavZone>& out);
 
 void RenderAll(
     OverlaySettings& cfg,

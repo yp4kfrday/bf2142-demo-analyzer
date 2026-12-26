@@ -1,5 +1,6 @@
 #include "aim_analyzer.h"
 #include "game_state.h"
+#include "match_exporter.h"
 #include "math3d.h"
 #include "minimap_tex.h"
 #include "overlay_ui.h"
@@ -155,6 +156,7 @@ bool g_imguiInitialized = false;
 
 game::GameReader g_reader;
 aim::AimAnalyzer g_analyzer;
+exporter::MatchExporter g_exporter;
 ui::OverlaySettings g_cfg;
 ui::MinimapTextureManager g_minimapTex;
 
@@ -185,6 +187,7 @@ struct PendingActions {
     std::atomic<int> povStep{0};
     std::atomic<bool> resetAnalyzer{false};
     std::atomic<bool> dumpDiagnostics{false};
+    std::atomic<bool> toggleExport{false};
     std::atomic<bool> sbConfirmEnter{false};
     std::atomic<int> sbMoveCursor{0};
 } g_actions;
@@ -621,6 +624,10 @@ LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
 
 #ifdef DEMO_ONLY_BUILD
             if (g_demoOnlyLocked.load(std::memory_order_relaxed)) {
+                if (vk == g_cfg.KeyFor(ui::BindAction::ExportToggle) && g_cfg.exportRecording) {
+                    g_actions.toggleExport.store(true);
+                    return 0;
+                }
                 return CallWindowProcA(g_origWndProc, hWnd, msg, wParam, lParam);
             }
 #endif
@@ -694,6 +701,10 @@ LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             if (vk == g_cfg.KeyFor(ui::BindAction::ResetAimStats)) {
                 g_actions.resetAnalyzer.store(true);
+                return 0;
+            }
+            if (vk == g_cfg.KeyFor(ui::BindAction::ExportToggle)) {
+                g_actions.toggleExport.store(true);
                 return 0;
             }
 #ifndef DEMO_ONLY_BUILD
@@ -1086,6 +1097,11 @@ void CleanupOnRenderThread() {
     }
 
     g_analyzer.FlushAndClose();
+    g_analyzer.SetEventCallback(nullptr);
+    if (g_exporter.IsRecording()) {
+        g_exporter.Stop();
+    }
+    g_cfg.exportRecording = false;
     g_minimapTex.Release();
 
     if (g_origWndProc && g_gameHwnd && IsWindow(g_gameHwnd)) {
@@ -1101,6 +1117,45 @@ void CleanupOnRenderThread() {
     }
 
     g_renderCleanupDone.store(true, std::memory_order_release);
+}
+
+void HandleExportToggle(const ui::FrameSnapshot& snap) {
+    if (g_exporter.IsRecording()) {
+        std::string savedPath;
+        const size_t ticks = g_exporter.TickCount();
+        const size_t events = g_exporter.EventCount();
+        const float dur = g_exporter.DurationSec();
+        if (g_exporter.Stop(&savedPath)) {
+            char msg[160] = {};
+            std::snprintf(msg, sizeof(msg), "Saved (%zu ticks, %zu events, %.1fs)", ticks, events, dur);
+            g_cfg.lastExportStatus = msg;
+            char toast[192] = {};
+            std::snprintf(toast, sizeof(toast), "Saved export_match.json (%zu ticks, %zu events)", ticks, events);
+            g_cfg.SetStatus(toast, 4.0f);
+        } else {
+            g_cfg.lastExportStatus = "ERROR: write failed";
+            g_cfg.SetStatus("Match Export save failed!", 3.5f);
+        }
+        g_cfg.exportRecording = false;
+        return;
+    }
+
+#ifdef DEMO_ONLY_BUILD
+    if (!snap.demoState.demoActive || !snap.inActiveDemoMatch) {
+        g_cfg.SetStatus("Match Export: Demo not active");
+        g_cfg.exportRecording = false;
+        return;
+    }
+#endif
+
+    g_exporter.Start(safemem::GetPathNextToDll("export_match.json"));
+    g_cfg.exportRecording = g_exporter.IsRecording();
+    g_cfg.lastExportStatus.clear();
+    if (snap.inActiveDemoMatch) {
+        g_cfg.SetStatus("Match Export: REC (10 Hz)");
+    } else {
+        g_cfg.SetStatus("Match Export: Armed (waiting for active demo)");
+    }
 }
 
 void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
@@ -1225,6 +1280,13 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
         g_actions.dumpDiagnostics.store(false);
 #endif
     }
+
+    if (g_actions.toggleExport.exchange(false)) {
+        HandleExportToggle(snap);
+    }
+
+    const auto exportFrameNow = std::chrono::steady_clock::now();
+    g_exporter.BeginFrame(snap.inActiveDemoMatch, snap.demoState.demoActive, exportFrameNow);
 
     if (snap.inActiveDemoMatch) {
     // Handle F6 POV toggle
@@ -1451,6 +1513,38 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
         g_analyzer.TrackKills(snap.targetPlayer, allPlayers, snap.closestEnemy, snap.minAngle, snap.closestDist);
     }
 
+    // 10 Hz Match Telemetry Exporter sampling (gated strictly on inActiveDemoMatch and demoActive under DEMO_ONLY_BUILD)
+    if (g_exporter.IsRecording() && g_exporter.ShouldSampleNow()) {
+        std::vector<ui::ActiveUavZone> rawUavs;
+        if (snap.bf2142Base != 0) {
+            ui::QueryActiveUAVs(snap.bf2142Base, snap.players, rawUavs);
+        }
+        std::vector<exporter::UavSample> uavSamples;
+        uavSamples.reserve(rawUavs.size());
+        for (const auto& u : rawUavs) {
+            exporter::UavSample us{};
+            us.team = u.team;
+            us.x = u.pos.x;
+            us.z = u.pos.z;
+            us.r = u.radius;
+            us.type = u.isSonar ? "sonar" : (u.isRadialRadar ? "radar" : "uav");
+            uavSamples.push_back(us);
+        }
+
+        exporter::SampleInput expIn{};
+        expIn.inActiveDemoMatch = snap.inActiveDemoMatch;
+        expIn.demoActive = snap.demoState.demoActive;
+        expIn.mapName = snap.minimapLevelName;
+        expIn.worldBounds.minX = snap.minimapBounds.minX;
+        expIn.worldBounds.maxX = snap.minimapBounds.maxX;
+        expIn.worldBounds.minZ = snap.minimapBounds.minZ;
+        expIn.worldBounds.maxZ = snap.minimapBounds.maxZ;
+        expIn.worldBounds.fromHeightdata = snap.minimapBounds.fromHeightdata;
+        expIn.players = &snap.players;
+        expIn.uavs = &uavSamples;
+        g_exporter.Sample(expIn, exportFrameNow);
+    }
+
 #ifndef DEMO_ONLY_BUILD
     const bool wantDump = g_actions.dumpDiagnostics.exchange(false);
     if ((g_cfg.diagOpen || wantDump) && snap.targetPlayer && snap.targetPlayer->soldierPtr != 0) {
@@ -1548,6 +1642,11 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
 
     ImGui::NewFrame();
 
+    g_cfg.exportRecording = g_exporter.IsRecording();
+    g_cfg.exportTickCount = g_exporter.TickCount();
+    g_cfg.exportEventCount = g_exporter.EventCount();
+    g_cfg.exportDurationSec = g_exporter.DurationSec();
+
     ui::UIActionOutputs uiOut{};
     ui::RenderAll(g_cfg, snap, g_analyzer, uiOut);
 
@@ -1570,6 +1669,9 @@ void UpdateFrameLogicAndRender(IDirect3DDevice9* device) {
     }
     if (uiOut.requestResetAnalyzer) {
         g_actions.resetAnalyzer.store(true);
+    }
+    if (uiOut.requestToggleExport) {
+        HandleExportToggle(snap);
     }
 #ifndef DEMO_ONLY_BUILD
     if (uiOut.requestDumpDiagnostics) {
@@ -1662,6 +1764,9 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     raycast::InstallVehGuard();
 
     g_analyzer.OpenLog(safemem::GetPathNextToDll("aim_log.txt"));
+    g_analyzer.SetEventCallback([](const aim::AimEventRecord& ev) {
+        g_exporter.OnAimEvent(ev);
+    });
 
     // Wait for RendDX9.dll and main game window to initialize
     for (int tries = 0; tries < 300; ++tries) {
@@ -1675,6 +1780,11 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (!QueryD3D9DeviceVTable(d3d9Vtbl, 119)) {
         safemem::LogCrash("Failed to query IDirect3DDevice9 vtable");
         g_analyzer.FlushAndClose();
+    g_analyzer.SetEventCallback(nullptr);
+    if (g_exporter.IsRecording()) {
+        g_exporter.Stop();
+    }
+    g_cfg.exportRecording = false;
     g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
@@ -1688,6 +1798,11 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
     if (MH_Initialize() != MH_OK) {
         safemem::LogCrash("MH_Initialize failed");
         g_analyzer.FlushAndClose();
+    g_analyzer.SetEventCallback(nullptr);
+    if (g_exporter.IsRecording()) {
+        g_exporter.Stop();
+    }
+    g_cfg.exportRecording = false;
     g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();
@@ -1701,6 +1816,11 @@ DWORD WINAPI MainWorkerThread(LPVOID lpParam) {
         safemem::LogCrash("MH_CreateHook / MH_EnableHook failed");
         MH_Uninitialize();
         g_analyzer.FlushAndClose();
+    g_analyzer.SetEventCallback(nullptr);
+    if (g_exporter.IsRecording()) {
+        g_exporter.Stop();
+    }
+    g_cfg.exportRecording = false;
     g_minimapTex.Release();
         raycast::RemoveVehGuard();
         safemem::RemoveVectoredCrashLogger();

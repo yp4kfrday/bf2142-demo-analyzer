@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -58,10 +59,26 @@ struct TelemetryEvent {
     float value = 0.0f;
 };
 
+struct AimEventRecord {
+    TelemetryEventType type = TelemetryEventType::Snap;
+    int32_t actorId = -1;
+    int32_t targetId = -1;
+    float x = 0.0f;
+    float z = 0.0f;
+    bool hasAngle = false;
+    float angleDeg = 0.0f;
+    raycast::VisResult vis = raycast::VisResult::Unknown;
+    std::string label;
+};
+
 class AimAnalyzer {
 public:
+    using EventCallback = std::function<void(const AimEventRecord&)>;
+
     AimAnalyzer() = default;
     ~AimAnalyzer();
+
+    void SetEventCallback(EventCallback cb) { eventCallback_ = std::move(cb); }
 
     bool OpenLog(const std::string& logPath);
     void FlushAndClose();
@@ -179,7 +196,9 @@ private:
         bool inferredFromAim,
         bool isTargetKiller,
         bool involvesTarget,
-        raycast::VisResult vis);
+        raycast::VisResult vis,
+        const math3d::Vec3& eventPos,
+        bool hasEventPos);
     void WriteLog(const char* fmt, ...);
     void ClearLockState();
     void CheckSnap(std::chrono::steady_clock::time_point now, const game::PlayerInfo& target, const game::PlayerInfo* enemy);
@@ -258,6 +277,7 @@ private:
     float trackedAdsSec_ = 0.0f;
     float lastLookSpeedDegS_ = 0.0f;
     bool telemetryEnabled_ = true;
+    EventCallback eventCallback_;
 };
 
 } // namespace aim

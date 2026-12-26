@@ -474,6 +474,25 @@ void AimAnalyzer::CheckSnap(std::chrono::steady_clock::time_point now, const gam
         WriteLog("[%s] [SNAP] %s -> %s: %.2f deg -> %.2f deg (delta +%.2f deg in %d ticks, %.0f deg/s, dist %dm)%s%s\n",
                  ts, target.name.c_str(), curTick.enemyName.c_str(),
                  prevTick.angle, curTick.angle, maxDelta, ticksCount, bestSpeed, distInt, zoomTag, losTag);
+
+        if (eventCallback_) {
+            AimEventRecord ev{};
+            ev.type = TelemetryEventType::Snap;
+            ev.actorId = target.id;
+            ev.targetId = curTick.enemyID;
+            const math3d::Vec3 actorPos = target.hasWorldPos ? target.worldPos : target.eyePos;
+            ev.x = actorPos.x;
+            ev.z = actorPos.z;
+            ev.hasAngle = true;
+            ev.angleDeg = maxDelta;
+            ev.vis = vis;
+            char lbl[192] = {};
+            std::snprintf(lbl, sizeof(lbl), "%s -> %s: %.1f->%.1f deg (%dm)",
+                          target.name.c_str(), curTick.enemyName.c_str(),
+                          prevTick.angle, curTick.angle, distInt);
+            ev.label = lbl;
+            eventCallback_(ev);
+        }
     }
 }
 
@@ -612,6 +631,24 @@ void AimAnalyzer::FinalizeLock(std::chrono::steady_clock::time_point /*now*/, co
             WriteLog("[%s] [LOCK] %s -> %s: avg %.2f deg for %.2fs (enemy moved %.1fm, aim rot %.1f deg, dist %.0fm)%s%s\n",
                      ts, targetName.c_str(), lockEnemyName_.c_str(),
                      avgAngle, duration, lockMaxMoved_, lockTargetAimMoved_, lockEnemyDist_, zoomTag, losTag);
+
+            if (eventCallback_) {
+                AimEventRecord ev{};
+                ev.type = TelemetryEventType::Lock;
+                ev.actorId = currentTargetID_;
+                ev.targetId = lockEnemyID_;
+                ev.x = lockLastTargetEye_.x;
+                ev.z = lockLastTargetEye_.z;
+                ev.hasAngle = true;
+                ev.angleDeg = avgAngle;
+                ev.vis = vis;
+                char lbl[192] = {};
+                std::snprintf(lbl, sizeof(lbl), "%s -> %s: avg %.2f deg for %.2fs (%.0fm)",
+                              targetName.c_str(), lockEnemyName_.c_str(),
+                              avgAngle, duration, lockEnemyDist_);
+                ev.label = lbl;
+                eventCallback_(ev);
+            }
         }
     }
     ClearLockState();
@@ -642,7 +679,9 @@ void AimAnalyzer::RecordKill(
     bool inferredFromAim,
     bool isTargetKiller,
     bool involvesTarget,
-    raycast::VisResult vis) {
+    raycast::VisResult vis,
+    const math3d::Vec3& eventPos,
+    bool hasEventPos) {
     KillFeedEntry entry{};
     entry.time = now;
     entry.killerID = killerID;
@@ -658,6 +697,33 @@ void AimAnalyzer::RecordKill(
     killFeed_.push_back(entry);
     if (killFeed_.size() > 8) {
         killFeed_.erase(killFeed_.begin());
+    }
+
+    if (eventCallback_) {
+        AimEventRecord ev{};
+        ev.type = TelemetryEventType::Kill;
+        ev.actorId = killerID;
+        ev.targetId = victimID;
+        if (hasEventPos && math3d::IsValidVec3(eventPos)) {
+            ev.x = eventPos.x;
+            ev.z = eventPos.z;
+        }
+        if (aimAngle >= 0.0f && aimAngle < 180.0f) {
+            ev.hasAngle = true;
+            ev.angleDeg = aimAngle;
+        }
+        ev.vis = vis;
+        char lbl[192] = {};
+        if (distance > 0.5f) {
+            std::snprintf(lbl, sizeof(lbl), "%s -> %s (%s%.0fm)",
+                          killerName.c_str(), victimName.c_str(),
+                          inferredFromAim ? "~" : "", distance);
+        } else {
+            std::snprintf(lbl, sizeof(lbl), "%s -> %s",
+                          killerName.c_str(), victimName.c_str());
+        }
+        ev.label = lbl;
+        eventCallback_(ev);
     }
 
     // Keep aim_log.txt, telemetry kill markers, and TrackedKillCount focused on the watched target
@@ -1034,10 +1100,12 @@ void AimAnalyzer::TrackKills(
                                           it->killerSoldierPtr, it->killerControlledPtr,
                                           matched.victimSoldierPtr, matched.victimControlledPtr);
             }
+            const bool hasEvPos = matched.hasVictimPos || it->hasKillerEye;
+            const math3d::Vec3 evPos = matched.hasVictimPos ? matched.victimPos : it->killerEye;
             RecordKill(now, it->killerID, it->killerTeam, it->killerName,
                        matched.victimName, matched.victimID, matched.victimTeam,
                        bestDist, (bestAngle < 180.0f) ? bestAngle : -1.0f,
-                       false, it->isTargetKiller, involvesTarget, vis);
+                       false, it->isTargetKiller, involvesTarget, vis, evPos, hasEvPos);
             it = pendingKills_.erase(it);
         } else if (it->isTargetKiller && age >= 0.65f) {
             // Fallback for watched target: most recent closely-aimed enemy within 2.5s
@@ -1064,17 +1132,21 @@ void AimAnalyzer::TrackKills(
                                               it->killerSoldierPtr, it->killerControlledPtr,
                                               ra.enemySoldierPtr, ra.enemyControlledPtr);
                 }
+                const bool hasEvPos = ra.hasEnemyPos || it->hasKillerEye;
+                const math3d::Vec3 evPos = ra.hasEnemyPos ? ra.enemyPos : it->killerEye;
                 RecordKill(now, it->killerID, it->killerTeam, it->killerName,
                            ra.enemyName, ra.enemyID, ra.enemyTeam,
-                           ra.distance, ra.angle, true, true, true, vis);
+                           ra.distance, ra.angle, true, true, true, vis, evPos, hasEvPos);
             } else {
                 RecordKill(now, it->killerID, it->killerTeam, it->killerName,
-                           "Unknown", -1, 0, 0.0f, -1.0f, false, true, true, raycast::VisResult::Unknown);
+                           "Unknown", -1, 0, 0.0f, -1.0f, false, true, true,
+                           raycast::VisResult::Unknown, it->killerEye, it->hasKillerEye);
             }
             it = pendingKills_.erase(it);
         } else if (!it->isTargetKiller && age >= 0.85f) {
             RecordKill(now, it->killerID, it->killerTeam, it->killerName,
-                       "Unknown", -1, 0, 0.0f, -1.0f, false, false, false, raycast::VisResult::Unknown);
+                       "Unknown", -1, 0, 0.0f, -1.0f, false, false, false,
+                       raycast::VisResult::Unknown, it->killerEye, it->hasKillerEye);
             it = pendingKills_.erase(it);
         } else {
             ++it;
