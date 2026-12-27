@@ -72,11 +72,22 @@ export function App() {
   const handleFile = useCallback(async (file: File) => {
     try {
       setLoadError(null);
+      if (file.size === 0) {
+        throw new Error('The selected file is empty. Please choose a valid export_match.json telemetry file.');
+      }
       if (file.size > 50 * 1024 * 1024) {
         throw new Error('Telemetry file exceeds 50 MB limit.');
       }
       const text = await file.text();
-      const json = JSON.parse(text);
+      if (text.trim().length === 0) {
+        throw new Error('The selected file is empty. Please choose a valid export_match.json telemetry file.');
+      }
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error('Malformed JSON file: unable to parse telemetry data.');
+      }
       loadParsedReplay(json, file.name);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to parse JSON file.');
@@ -87,14 +98,15 @@ export function App() {
     try {
       setIsLoadingDemo(true);
       setLoadError(null);
-      const resp = await fetch('/demo_match.json');
+      const sampleUrl = `${import.meta.env.BASE_URL}demo_match.json`;
+      const resp = await fetch(sampleUrl);
       if (!resp.ok) {
-        throw new Error(`Could not fetch bundled demo_match.json (HTTP ${resp.status}).`);
+        throw new Error(`Could not fetch bundled sample match (HTTP ${resp.status}).`);
       }
       const json = await resp.json();
-      loadParsedReplay(json, 'demo_match.json (Bundled Sample)');
+      loadParsedReplay(json, 'Sample Match');
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to load demo match.');
+      setLoadError(err instanceof Error ? err.message : 'Failed to load sample match.');
     } finally {
       setIsLoadingDemo(false);
     }
@@ -363,7 +375,7 @@ export function App() {
             onClick={handleLoadDemo}
             disabled={isLoadingDemo}
           >
-            {isLoadingDemo ? 'Loading…' : 'Load Demo Match'}
+            {isLoadingDemo ? 'Loading…' : 'Load Sample Match'}
           </button>
           <input
             ref={fileInputRef}
@@ -403,7 +415,7 @@ export function App() {
                 onClick={handleLoadDemo}
                 disabled={isLoadingDemo}
               >
-                {isLoadingDemo ? 'Loading Demo Match…' : '▶ Load Demo Match'}
+                {isLoadingDemo ? 'Loading Sample Match…' : '▶ Load Sample Match'}
               </button>
               <button
                 type="button"

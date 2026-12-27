@@ -135,9 +135,10 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
       customMapUrlRef.current = null;
     }
 
+    const base = import.meta.env.BASE_URL;
     const candidates = Array.from(new Set([
-      `/maps/${data.mapName}.png`,
-      `/maps/${data.mapName.toLowerCase()}.png`,
+      `${base}maps/${data.mapName}.png`,
+      `${base}maps/${data.mapName.toLowerCase()}.png`,
     ]));
 
     const tryLoad = (index: number) => {

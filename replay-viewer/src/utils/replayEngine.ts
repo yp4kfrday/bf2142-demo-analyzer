@@ -106,6 +106,10 @@ export function parseMatchReplayJson(raw: unknown): MatchReplayData {
     })
     .sort((a, b) => a.t - b.t);
 
+  if (ticks.length === 0) {
+    throw new Error('Telemetry file contains no recorded ticks (empty match).');
+  }
+
   const events: MatchEvent[] = Array.isArray(obj.events)
     ? obj.events
         .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))

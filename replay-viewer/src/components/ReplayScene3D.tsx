@@ -475,9 +475,10 @@ export const ReplayScene3D: React.FC<ReplayScene3DProps> = ({
     setMapLoaded(false);
 
     const loader = new THREE.TextureLoader();
+    const base = import.meta.env.BASE_URL;
     const candidates = Array.from(new Set([
-      `/maps/${data.mapName}.png`,
-      `/maps/${data.mapName.toLowerCase()}.png`,
+      `${base}maps/${data.mapName}.png`,
+      `${base}maps/${data.mapName.toLowerCase()}.png`,
     ]));
 
     const tryLoadTex = (idx: number) => {

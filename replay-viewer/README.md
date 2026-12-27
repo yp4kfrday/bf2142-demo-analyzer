@@ -1,28 +1,15 @@
 # BF2142 BattleRecorder — Web Replay Viewer
 
-Standalone React + TypeScript + Vite + Three.js replay viewer for BattleRecorder match telemetry exported by `bf2142_internal.dll` / `bf2142_internal_shared.dll`.
+Client-side React + TypeScript + Vite + Three.js replay viewer for BattleRecorder match telemetry (`export_match.json`). Runs 100% in the browser with no backend required.
 
-## 1. Exporting a Match from BF2142
+## Current Status (Real Parser vs. Sample Data)
 
-1. Load any BattleRecorder demo in Battlefield 2142 with the analyzer DLL active.
-2. Start and stop recording using either:
-   - **Hotkey:** press **`F12`** (rebindable in `F1 -> Controls`).
-   - **Menu:** press **`F1` -> General -> `Start Match Export` / `Stop Match Export`**.
-3. On Stop (or DLL unload via `End`), compact 10 Hz telemetry is written to `export_match.json` next to the DLL / `BF2142.exe`.
+- **Real Telemetry Parser:** `parseMatchReplayJson` parses and validates real v1 `export_match.json` telemetry exported directly from BF2142 BattleRecorder by `bf2142_internal.dll` / `bf2142_internal_shared.dll` (`cpp/analyzer/match_exporter.cpp`). Empty or malformed JSON files are rejected gracefully without crashing the UI.
+- **Bundled Sample Match:** Clicking **`Load Sample Match`** loads `public/demo_match.json` — a real 10 Hz Fall of Berlin BattleRecorder recording whose player callsigns have been anonymized (`EU_Alpha_*` / `PAC_Bravo_*`) for public deployment.
+- **Not In-Browser `.bf2demo` Parsing:** Raw binary `.bf2demo` files are not parsed in the browser; export them to `export_match.json` first using the BattleRecorder analyzer DLL.
+- **Minimap PNGs:** Proprietary BF2142 map textures are not committed to the repository. Without a PNG in `public/maps/<mapname>.png`, the viewer renders a clean tactical grid fallback (or lets you upload a local PNG via `Upload PNG`).
 
-## 2. Extracting Minimap PNGs (Optional)
-
-The viewer falls back to a clean tactical grid if no minimap image is present. To display actual BF2142 level minimaps automatically, extract them from your local game folder:
-
-```bash
-python tools/extract_minimaps.py "<path-to-BF2142>"
-```
-
-- Reads `Hud/Minimap/ingameMap.dds` from `<game_dir>/mods/bf2142/Levels/*/client.zip`.
-- Outputs lowercase `<mapname>.png` files into `replay-viewer/public/maps/` (git-ignored).
-- Works with Python 3 standard library out of the box (uses Pillow if installed, otherwise uses a built-in pure-Python DDS decoder).
-
-## 3. Running Locally
+## Local Development
 
 ```bash
 cd replay-viewer
@@ -30,19 +17,48 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173/` and either:
-- Click **`Load Demo Match`** to play the bundled sample (`public/demo_match.json`) in one click, or
-- Drag-and-drop / select any `export_match.json` file.
+Open `http://localhost:5173/` and click **`Load Sample Match`** (or drag-and-drop any `export_match.json`).
 
-To build for production:
+Validation commands:
 
 ```bash
-npm run build
+npm run typecheck   # tsc -b --noEmit
+npm run build       # tsc -b && vite build
 ```
 
-## 4. Camera Modes & Controls
+## Exporting Matches & Minimaps (Optional)
 
-- **`2D`** — High-DPI top-down Canvas renderer with 60 FPS tick interpolation, scroll zoom / drag pan, `Fit Action` / `Full Map`, directional view cones (narrowing & lengthening when ADS/scoped), pulsing UAV/Sonar rings, player hover tooltips, and optional Kill Heatmap.
-- **`3D Table`** — Esports-style ~52° angled Three.js tactical board (`OrbitControls`: left-drag orbit, right-drag pan, scroll zoom, `Fit Action`), dark-tinted sharp minimap plane, short directional aim rays, vertical elevation pins, neon UAV/Sonar rings, and 1.5s glowing **Kill Laser** beams.
-- **`3rd` / `1st` Person (Optional Extras)** — Accessible via the `Cam: Orbit | 3rd | 1st` toggle inside the 3D toolbar. `3rd` tracks behind the selected player; `1st` attaches to eye height (`y + 1.6`) with `(dx, dy, dz)` pitch/yaw, synced zoom FOV, and a subtle scope reticle when `zoom < 0.75`.
-- **Playback & Events** — `Space` (Play/Pause), `Left`/`Right` arrows (step seek), `0.25x`–`4x` speed selector, timeline scrubber with `KILL`/`SNAP`/`LOCK` markers, and an Events sidebar (filterable by type and selected player; clicking any event seeks to `t - 0.5s` and highlights actor/target).
+1. **Export telemetry from BF2142:** Load a BattleRecorder demo with the analyzer DLL active and toggle recording with **`F12`** (or `F1 -> General -> Start / Stop Match Export`). Stopping or unloading (`End`) writes `export_match.json`.
+2. **Extract local minimap PNGs (optional):**
+   ```bash
+   python tools/extract_minimaps.py "<path-to-BF2142>"
+   ```
+   Extracts `Hud/Minimap/ingameMap.dds` from `<game_dir>/mods/bf2142/Levels/*/client.zip` into `replay-viewer/public/maps/<mapname>.png` (git-ignored). Uses Pillow if installed, or a built-in pure-Python DDS decoder with zero extra dependencies.
+
+## Camera Modes & Controls
+
+- **`2D`** — High-DPI top-down Canvas renderer with 60 FPS interpolation, zoom/pan, directional view cones (narrowing/lengthening when ADS/scoped), pulsing UAV/Sonar rings, hover tooltips, and Kill Heatmap.
+- **`3D Table`** — Angled ~52° Three.js tactical board (`OrbitControls`: left-drag orbit, right-drag pan, scroll zoom, `Fit Action`), sharp dark-tinted map/grid plane, short aim rays, vertical elevation pins, neon UAV/Sonar rings, and 1.5s glowing **Kill Laser** beams.
+- **`3rd` / `1st` Person (Extras)** — Switch via `Cam: Orbit | 3rd | 1st` inside the 3D toolbar. `1st` attaches to eye height (`y + 1.6`) with `(dx, dy, dz)` pitch/yaw, synced zoom FOV, and a scope reticle when `zoom < 0.75`.
+- **Playback & Events** — `Space` (Play/Pause), `Left`/`Right` arrows (step seek), `0.25x`–`4x` speed selector, timeline event ticks, and a filterable Events sidebar (clicking any event seeks to `t - 0.5s` and highlights actor/target).
+
+## Deployment
+
+`vite.config.ts` defaults to `base: './'` (overridable via `VITE_BASE_PATH`), and all bundled assets resolve through `import.meta.env.BASE_URL` so both root-domain and subpath deployments work cleanly.
+
+### Deploy to Vercel
+
+1. Import this repository in Vercel.
+2. Set **Root Directory** to `replay-viewer`.
+3. Vercel automatically picks up `replay-viewer/vercel.json` (`npm run build`, output `dist`, SPA rewrite to `/index.html`).
+4. Click **Deploy**.
+
+### Deploy to GitHub Pages
+
+- **Automated (recommended):** Enable **Settings -> Pages -> Source: GitHub Actions**. Pushing changes under `replay-viewer/` to `main` (or triggering **Actions -> Deploy Replay Viewer (GitHub Pages)** manually) runs `.github/workflows/deploy-replay-viewer.yml` and publishes `replay-viewer/dist`.
+- **Manual build for subpath:**
+  ```bash
+  cd replay-viewer
+  VITE_BASE_PATH="/<repo-name>/" npm run build
+  ```
+  Publish the resulting `replay-viewer/dist` directory to your `gh-pages` branch.
